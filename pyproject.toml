@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "限定范围电脑任务"
 requires-python = ">=3.10"
 dependencies = []
+authors = [{name = "小米"}]
 
 [project.scripts]
 desk-runner = "app.cli:main"
