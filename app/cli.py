@@ -24,3 +24,7 @@ def main(argv=None):
         return
     from .server import main as serve_main
     serve_main(["--port", str(args.port)] + (["--db", args.db] if args.db else []))
+
+
+if __name__ == "__main__":
+    main()

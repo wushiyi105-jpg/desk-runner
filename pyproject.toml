@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desk-runner"
-version = "0.1.0"
-description = "限定范围电脑任务"
+version = "0.2.0"
+description = "限定目录内生成会议纪要的可审计工作台"
 requires-python = ">=3.10"
-dependencies = []
-authors = [{name = "小米"}]
+dependencies = ["cryptography>=41"]
+authors = [{name = "shiyi"}]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "playwright>=1.44", "build>=1.2"]
 
 [project.scripts]
 desk-runner = "app.cli:main"

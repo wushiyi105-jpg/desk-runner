@@ -1,4 +1,10 @@
 __pycache__/
 *.pyc
 .venv/
+.tmpvenv/
 data/
+.ruff_cache/
+ui-evidence/
+*.log
+junit-*.xml
+tests.log
