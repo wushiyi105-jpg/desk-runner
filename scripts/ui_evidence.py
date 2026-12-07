@@ -50,6 +50,7 @@ class FakeModel:
     def __init__(self):
         self.calls = 0
         self.targets: list[str] = []
+        self.hosts: list[str] = []
         self.key_seen = False
         self.observe_index: dict[str, int] = {}
 
@@ -92,6 +93,7 @@ class ModelHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         self.fake.calls += 1
         self.fake.targets.append(self.path)
+        self.fake.hosts.append(self.headers.get("Host", ""))
         self.fake.key_seen = self.fake.key_seen or (self.headers.get("Authorization") == f"Bearer {SECRET}")
         payload = json.loads(raw.decode("utf-8"))
         value = self.fake.response(payload["messages"], payload.get("model", ""))
@@ -380,8 +382,12 @@ def main() -> None:
 
         manifest["synthetic_model_calls"] = fake.calls
         manifest["synthetic_http_targets"] = [{"path": path} for path in fake.targets]
+        manifest["synthetic_http_hosts"] = sorted(set(fake.hosts))
         manifest["synthetic_key_seen"] = fake.key_seen
-        manifest["real_model_sent"] = any(not url.startswith(model_url) for url in [])  # no external endpoints used
+        manifest["model_base_url"] = model_url
+        manifest["real_model_sent"] = any(
+            not host.startswith(("127.0.0.1", "localhost")) for host in fake.hosts
+        )
         manifest["byok_runs"] = len([run for run in store.list_runs() if run["status"] == "succeeded"])
         manifest["local_runs"] = 0
         manifest["status_flow"] = ["draft", "generated", "reviewed", "approved", "completed"]
