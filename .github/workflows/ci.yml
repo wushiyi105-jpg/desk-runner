@@ -143,6 +143,8 @@ jobs:
           import json
           from pathlib import Path
           m = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
+          print("DEBUG real_model_sent", repr(m.get("real_model_sent")))
+          print("DEBUG export boundary", json.dumps(m.get("export", {}).get("boundary", {}), ensure_ascii=False))
           assert m["version"] == "0.3.1", m["version"]
           assert m["horizontal_overflow"] is False
           assert m["real_model_sent"] == "unknown"
@@ -192,6 +194,7 @@ jobs:
           print("evidence ok", len(m["files"]), m["synthetic_model_calls"])
           PY
       - name: Upload UI evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ui-evidence
