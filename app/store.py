@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import binascii
+import hashlib
 import json
 import os
 import sqlite3
@@ -16,7 +17,7 @@ from cryptography.exceptions import InvalidTag
 
 from . import domain, security
 
-LATEST = 3
+LATEST = 4
 SETTING_KEYS = {
     "mode",
     "base_url",
@@ -57,6 +58,7 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.key_path = self.path.parent / ".desk-runner-key"
         self._init()
+        domain.recover_executions(self)
 
     @contextmanager
     def _conn(self):
@@ -181,6 +183,30 @@ class Store:
                 ):
                     conn.execute(index)
                 conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)", (_now(),))
+            if 4 not in applied:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS write_intents (
+                        id TEXT PRIMARY KEY,
+                        record_id TEXT NOT NULL,
+                        record_version INTEGER NOT NULL,
+                        target TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        content_sha256 TEXT NOT NULL,
+                        previous_exists INTEGER NOT NULL DEFAULT 0,
+                        previous_content TEXT NOT NULL DEFAULT '',
+                        previous_sha256 TEXT NOT NULL DEFAULT '',
+                        record_snapshot TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        error TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_write_intents_pending_record
+                        ON write_intents(record_id) WHERE state = 'pending';
+                    """
+                )
+                conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)", (_now(),))
             conn.execute("UPDATE records SET updated_at = COALESCE(NULLIF(updated_at,''), created_at)")
 
     @staticmethod
@@ -215,6 +241,186 @@ class Store:
             )
             conn.execute("COMMIT")
         return self.get(rid)
+
+    def begin_execute(
+        self,
+        record: dict[str, Any],
+        plan: dict[str, Any],
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Claim the write before touching the filesystem.
+
+        The record moves to ``writing`` in the same transaction that stores the
+        unique intent. A second execute, or an archive that already moved the
+        version, therefore cannot reach the file write.
+        """
+        expected = int(record["version"] if expected_version is None else expected_version)
+        if hashlib.sha256(str(plan["content"]).encode("utf-8")).hexdigest() != plan["content_sha256"]:
+            raise ValueError("写入内容摘要不一致")
+        if not str(plan["target"]).strip():
+            raise ValueError("写入目标不能为空")
+        intent_id = uuid.uuid4().hex[:12]
+        now = _now()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT version, result FROM records WHERE id = ?", (record["id"],)).fetchone()
+            if not row:
+                raise ValueError("记录不存在")
+            version = int(row["version"])
+            if version != expected:
+                raise ConflictError("记录版本已变化，请刷新后重试")
+            current = json.loads(row["result"])
+            if current.get("status") != "approved":
+                raise ValueError("只有已采用且未被其他写入领取的任务才能写入")
+            active = conn.execute(
+                "SELECT id FROM write_intents WHERE record_id = ? AND state = 'pending'",
+                (record["id"],),
+            ).fetchone()
+            if active:
+                raise ConflictError("该任务已有未完成的写入，请先恢复或等待完成")
+            claim_result = dict(current)
+            claim_result["status"] = "writing"
+            claim_result["write_intent"] = {
+                "id": intent_id,
+                "state": "pending",
+                "target": str(plan["target"]),
+                "content_sha256": plan["content_sha256"],
+            }
+            claim_result["summary"] = f"{current.get('task', '')}: 正在写入，等待落盘确认"
+            conn.execute(
+                "INSERT INTO write_intents "
+                "(id, record_id, record_version, target, content, content_sha256, previous_exists, "
+                "previous_content, previous_sha256, record_snapshot, state, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (
+                    intent_id,
+                    record["id"],
+                    version + 1,
+                    str(plan["target"]),
+                    str(plan["content"]),
+                    plan["content_sha256"],
+                    int(bool(plan.get("previous_exists"))),
+                    str(plan.get("previous_content", "")),
+                    str(plan.get("previous_sha256", "")),
+                    _json(current),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE records SET result = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                (_json(claim_result), now, record["id"]),
+            )
+            conn.execute("COMMIT")
+        return self.get_write_intent(intent_id)
+
+    def complete_execute(self, intent_id: str, result: dict[str, Any]) -> dict[str, Any]:
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute("SELECT * FROM write_intents WHERE id = ?", (intent_id,)).fetchone()
+            if not intent:
+                raise ValueError("写入意图不存在")
+            if intent["state"] == "committed":
+                conn.execute("COMMIT")
+                return self.get(intent["record_id"])
+            if intent["state"] != "pending":
+                raise ConflictError("写入意图已结束，不能重复完成")
+            row = conn.execute(
+                "SELECT version, result FROM records WHERE id = ?", (intent["record_id"],)
+            ).fetchone()
+            if not row:
+                raise ConflictError("记录不存在")
+            current = json.loads(row["result"])
+            if (
+                int(row["version"]) != int(intent["record_version"])
+                or current.get("status") != "writing"
+                or (current.get("write_intent") or {}).get("id") != intent_id
+            ):
+                raise ConflictError("记录已变化，不能完成这次写入")
+            conn.execute(
+                "UPDATE records SET result = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                (_json(result), _now(), intent["record_id"]),
+            )
+            conn.execute(
+                "UPDATE write_intents SET state = 'committed', updated_at = ? WHERE id = ?",
+                (_now(), intent_id),
+            )
+            conn.execute("COMMIT")
+        return self.get(intent["record_id"])
+
+    def fail_execute(
+        self,
+        intent_id: str,
+        error: str,
+        fallback_result: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute("SELECT * FROM write_intents WHERE id = ?", (intent_id,)).fetchone()
+            if not intent:
+                raise ValueError("写入意图不存在")
+            if intent["state"] != "pending":
+                conn.execute("COMMIT")
+                return self.get(intent["record_id"])
+            conn.execute(
+                "UPDATE write_intents SET state = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                (str(error)[:2000], _now(), intent_id),
+            )
+            row = conn.execute(
+                "SELECT version, result FROM records WHERE id = ?", (intent["record_id"],)
+            ).fetchone()
+            if row:
+                current = json.loads(row["result"])
+                if (
+                    int(row["version"]) == int(intent["record_version"])
+                    and current.get("status") == "writing"
+                    and (current.get("write_intent") or {}).get("id") == intent_id
+                ):
+                    fallback = dict(fallback_result or json.loads(intent["record_snapshot"]))
+                    fallback["status"] = "approved"
+                    fallback["write_error"] = str(error)[:1000]
+                    fallback["write_intent"] = {"id": intent_id, "state": "failed"}
+                    fallback["summary"] = f"{fallback.get('task', '')}: 写入失败，已回滚，可重试"
+                    conn.execute(
+                        "UPDATE records SET result = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                        (_json(fallback), _now(), intent["record_id"]),
+                    )
+            conn.execute("COMMIT")
+        return self.get(intent["record_id"])
+
+    def get_write_intent(self, intent_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM write_intents WHERE id = ?", (intent_id,)).fetchone()
+        return self._intent_row(row) if row else None
+
+    def list_write_intents(self, state: str | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if state:
+                rows = conn.execute(
+                    "SELECT * FROM write_intents WHERE state = ? ORDER BY created_at", (state,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM write_intents ORDER BY created_at").fetchall()
+        return [self._intent_row(row) for row in rows]
+
+    @staticmethod
+    def _intent_row(row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "record_id": row["record_id"],
+            "record_version": int(row["record_version"]),
+            "target": row["target"],
+            "content": row["content"],
+            "content_sha256": row["content_sha256"],
+            "previous_exists": bool(row["previous_exists"]),
+            "previous_content": row["previous_content"],
+            "previous_sha256": row["previous_sha256"],
+            "record_snapshot": json.loads(row["record_snapshot"]),
+            "state": row["state"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
 
     def get(self, rid: str) -> dict[str, Any] | None:
         with self._conn() as conn:

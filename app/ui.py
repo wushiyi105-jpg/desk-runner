@@ -175,7 +175,7 @@ def action_forms(record: dict[str, Any]) -> str:
         forms.append(
             f'<form method="post" action="/app/tasks/{esc(record["id"])}/act"><input type="hidden" name="action" value="execute"><button class="btn" type="submit">写入限定目录</button></form>'
         )
-    if status not in {"draft", "generated", "archived"}:
+    if status not in {"draft", "generated", "archived", "writing"}:
         forms.append(
             f'<form method="post" action="/app/tasks/{esc(record["id"])}/act"><input type="hidden" name="action" value="archive"><button class="btn ghost" type="submit">归档</button></form>'
         )

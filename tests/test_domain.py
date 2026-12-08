@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from app import domain
+from app.store import Store
 
 PAYLOAD = {
     "task": "产品周会纪要",
@@ -34,6 +35,7 @@ class DeskRunnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["DESK_ROOT"] = self.tmp.name
+        self.store = Store(Path(self.tmp.name) / "app.db")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -66,7 +68,8 @@ class DeskRunnerTest(unittest.TestCase):
         self.assertEqual(reviewed["status"], "reviewed")
         approved = domain.act({"result": reviewed}, "approve", {})
         self.assertEqual(approved["status"], "approved")
-        completed = domain.act({"result": approved}, "execute", {})
+        saved = self.store.save(domain.KIND, PAYLOAD, approved)
+        completed = domain.execute(self.store, saved)
         self.assertEqual(completed["status"], "completed")
         target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
         self.assertTrue(target.exists())

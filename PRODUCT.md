@@ -12,11 +12,13 @@
 - 配置与记录绑定：配置代际或记录版本变化时，待确认请求作废并返回 409。
 - BYOK Key：AES-GCM 加密保存，页面、导出、运行输出不回显。
 - 路径与内容双重校验：拒绝绝对路径、`../` 越界和非 `.md` 文件名；写入前复核内容 SHA-256。
-- SQLite schema 1→2→3 迁移，记录版本、运行记录、待确认、预算和原子写回。
+- 写入意图：存储先领取最新已采用版本并记录唯一意图，再写唯一临时文件；替换失败回滚文件与状态，数据库提交失败由重启恢复补齐；归档/执行交错和重复提交不会先改文件。
+- 导出来源：从实际 run 派生调用尝试、成功/失败、请求与真实模型、端点来源；远端无法判定时用 `unknown`，不硬编码“未调用”。
+- SQLite schema 1→4 迁移，记录版本、运行记录、待确认、预算、写盘意图和原子写回。
 
 ## 状态
 
-`draft` 待生成、`generated` 待判断、`reviewed` 模型判断可用、`needs_work` 需修改、`blocked` 阻断、`approved` 已采用、`completed` 已写入、`archived` 已归档。
+`draft` 待生成、`generated` 待判断、`reviewed` 模型判断可用、`needs_work` 需修改、`blocked` 阻断、`approved` 已采用、`writing` 写入中、`completed` 已写入、`archived` 已归档。
 
 只有 `reviewed` 能采用，只有 `approved` 能写入；`needs_work` 和 `blocked` 都不能采用。
 
@@ -29,7 +31,7 @@
 
 ## 验收证据
 
-- 31 项单元与 Web 测试通过。
+- 38 项单元与 Web 测试通过（以同 SHA CI JUnit 为准）。
 - ruff 检查通过。
 - 双版本 Python 3.10 / 3.12 远端 CI。
 - `scripts/ui_evidence.py` 生成 26 个文件，覆盖主流程、越界拒绝、配置漂移 409、观察工具序列、桌面与移动端页面。

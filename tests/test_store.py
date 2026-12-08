@@ -92,10 +92,9 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(record["result"]["judged_by_model"], "synthetic-model")
 
         approved = domain.act(record, "approve", {})
-        self.store.update_result(record["id"], approved, expected_version=record["version"])
-        approved_record = self.store.get(record["id"])
-        completed = domain.act(approved_record, "execute", {})
-        self.store.update_result(record["id"], completed, expected_version=approved_record["version"])
+        approved_record = self.store.update_result(record["id"], approved, expected_version=record["version"])
+        completed = domain.execute(self.store, approved_record)
+        self.assertEqual(completed["result"]["status"], "completed")
         self.assertTrue((Path(self.tmp.name) / "meeting-notes" / "weekly.md").exists())
 
     def test_config_drift_invalidates_pending(self):

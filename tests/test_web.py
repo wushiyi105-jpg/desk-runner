@@ -55,7 +55,7 @@ class WebTest(unittest.TestCase):
             self.assertIn("Desk Runner", body)
         code, body, _ = request(self.base + "/api/health")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["version"], "0.2.0")
+        self.assertEqual(json.loads(body)["version"], "0.3.0")
 
     def test_create_and_export(self):
         code, _, headers = request(
@@ -78,7 +78,11 @@ class WebTest(unittest.TestCase):
         self.assertIn("待模型生成", body)
         code, body, _ = request(self.base + f"/app/tasks/{record_id}/export")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["record"]["result"]["status"], "draft")
+        payload = json.loads(body)
+        self.assertEqual(payload["record"]["result"]["status"], "draft")
+        self.assertFalse(payload["boundary"]["model_request_sent"])
+        self.assertFalse(payload["boundary"]["real_model_sent"])
+        self.assertFalse(payload["boundary"]["key_material_included"])
 
     def test_invalid_create_and_missing_page(self):
         code, body, _ = request(self.base + "/app/tasks/new", {"task": "x", "root": "../x", "filename": "a.md", "transcript": "t"})

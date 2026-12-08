@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 TITLE = "Desk Runner"
 TAGLINE = "在限定目录内生成会议纪要，模型起草、程序守边界、用户确认后写盘。"
 KIND = "desk_task"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 FIELDS = [
     {
@@ -87,6 +88,7 @@ STATUS_LABELS = {
     "needs_work": "模型要求修改",
     "blocked": "模型判定阻断",
     "approved": "已采用",
+    "writing": "写入中",
     "completed": "已写入",
     "archived": "已归档",
 }
@@ -213,6 +215,167 @@ def apply_judge(result: dict[str, Any], output: dict[str, Any], *, judged_by_mod
     return updated
 
 
+def prepare_execute(record: dict[str, Any]) -> dict[str, Any]:
+    result = dict(record.get("result") or {})
+    if result.get("status") != "approved":
+        raise ValueError("只有已采用的纪要才能写入")
+    content = str(result.get("draft_content", ""))
+    if not content:
+        raise ValueError("没有可写入的纪要内容")
+    content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    if content_sha256 != result.get("draft_sha256"):
+        raise ValueError("纪要内容与模型生成版本不一致，请重新判断")
+    base = _base()
+    root_path = _safe(base, result["root"])
+    filename = str(result.get("filename", "")).strip().replace("\\", "/")
+    if not filename.lower().endswith(".md"):
+        raise ValueError("纪要文件必须是 .md")
+    target = _safe(root_path, filename)
+    previous_exists = target.is_file()
+    previous_bytes = target.read_bytes() if previous_exists else b""
+    previous_content = previous_bytes.decode("utf-8", "replace") if previous_exists else ""
+    return {
+        "target": str(target.relative_to(base)),
+        "content": content,
+        "content_sha256": content_sha256,
+        "previous_exists": previous_exists,
+        "previous_content": previous_content,
+        "previous_sha256": hashlib.sha256(previous_bytes).hexdigest() if previous_exists else "",
+    }
+
+
+def _restore_previous(intent: dict[str, Any], target: Path) -> None:
+    current_exists = target.is_file()
+    current_sha256 = hashlib.sha256(target.read_bytes()).hexdigest() if current_exists else ""
+    if intent["previous_exists"]:
+        if current_sha256 != intent["previous_sha256"]:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_name(f"{target.name}.restore.{intent['id']}.tmp")
+            temp.write_text(intent["previous_content"], encoding="utf-8")
+            os.replace(temp, target)
+        return
+    if current_exists and current_sha256 == intent["content_sha256"]:
+        target.unlink()
+
+
+def _completion_result(intent: dict[str, Any], target: Path, *, recovered: bool) -> dict[str, Any]:
+    base = _base()
+    result = dict(intent["record_snapshot"])
+    root_path = _safe(base, result["root"])
+    data = target.read_bytes()
+    digest_value = hashlib.sha256(data).hexdigest()
+    result["status"] = "completed"
+    result["write_intent"] = {"id": intent["id"], "state": "committed"}
+    result["write_error"] = ""
+    result["receipt"] = [
+        {
+            "op": "write",
+            "path": str(target.relative_to(base)),
+            "bytes": target.stat().st_size,
+            "sha256": digest_value,
+            "write_id": intent["id"],
+            "previous_exists": bool(intent["previous_exists"]),
+            "previous_sha256": intent["previous_sha256"],
+            "recovered": bool(recovered),
+        },
+        {
+            "op": "list",
+            "files": sorted(str(p.relative_to(base)) for p in root_path.rglob("*") if p.is_file()),
+        },
+    ]
+    result["summary"] = f"{result['task']}: 已写入 {target.relative_to(base)} ({target.stat().st_size} B)"
+    if recovered:
+        result["write_recovery"] = {
+            "recovered": True,
+            "write_id": intent["id"],
+            "reason": "启动恢复：文件摘要与写入意图一致，补记完成状态",
+        }
+    return result
+
+
+def _failed_result(intent: dict[str, Any], error: str) -> dict[str, Any]:
+    result = dict(intent["record_snapshot"])
+    result["status"] = "approved"
+    result["write_error"] = str(error)[:1000]
+    result["write_intent"] = {"id": intent["id"], "state": "failed"}
+    result["summary"] = f"{result.get('task', '')}: 写入失败，已回滚，可重试"
+    return result
+
+
+def execute(store: Any, record: dict[str, Any], expected_version: int | None = None) -> dict[str, Any]:
+    """Claim, write and complete under a durable write intent."""
+    from .store import ConflictError
+
+    plan = prepare_execute(record)
+    intent = store.begin_execute(record, plan, expected_version=expected_version)
+    base = _base()
+    target = _safe(base, intent["target"])
+    temp = target.with_name(f"{target.name}.{intent['id']}.tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(temp, "xb") as handle:
+            handle.write(intent["content"].encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    except Exception as exc:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        try:
+            _restore_previous(intent, target)
+        except Exception:
+            pass
+        try:
+            store.fail_execute(intent["id"], str(exc), fallback_result=_failed_result(intent, str(exc)))
+        except Exception:
+            pass
+        raise
+    try:
+        completed = _completion_result(intent, target, recovered=False)
+        return store.complete_execute(intent["id"], completed)
+    except Exception as exc:
+        raise ConflictError("纪要文件已写入，但状态提交未完成；下一次启动会自动恢复") from exc
+
+
+def recover_executions(store: Any, base: Path | None = None) -> list[str]:
+    """Reconcile durable write intents after a crash or failed DB commit."""
+    base_path = Path(base or _base())
+    recovered: list[str] = []
+    for intent in store.list_write_intents("pending"):
+        try:
+            target = _safe(base_path, intent["target"])
+            current_sha256 = (
+                hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else ""
+            )
+            if current_sha256 == intent["content_sha256"]:
+                try:
+                    completed = _completion_result(intent, target, recovered=True)
+                    store.complete_execute(intent["id"], completed)
+                    recovered.append(intent["id"])
+                    continue
+                except Exception:
+                    pass
+            try:
+                _restore_previous(intent, target)
+            except Exception:
+                pass
+            try:
+                store.fail_execute(
+                    intent["id"],
+                    "启动恢复：写入未完成，已按写入意图回滚",
+                    fallback_result=_failed_result(
+                        intent, "启动恢复：写入未完成，已按写入意图回滚"
+                    ),
+                )
+            except Exception:
+                pass
+        except Exception:
+            continue
+    return recovered
+
+
 def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, Any]:
     result = dict(record["result"])
     status = result.get("status")
@@ -223,49 +386,59 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
         result["summary"] = f"{result['task']}: 已采用，等待写入"
         return result
     if action == "execute":
-        if status != "approved":
-            raise ValueError("只有已采用的纪要才能写入")
-        return _execute(result)
+        raise ValueError("写入必须通过存储领取的 execute 流程")
     if action == "archive":
-        if status in {"draft", "generated"}:
-            raise ValueError("草稿尚未完成，不能归档")
+        if status in {"draft", "generated", "writing"}:
+            raise ValueError("草稿未完成或正在写入，不能归档")
         result["status"] = "archived"
         result["summary"] = f"{result['task']}: 已归档"
         return result
     raise ValueError("未知操作")
 
 
-def _execute(result: dict[str, Any]) -> dict[str, Any]:
-    content = str(result.get("draft_content", ""))
-    if not content:
-        raise ValueError("没有可写入的纪要内容")
-    if hashlib.sha256(content.encode("utf-8")).hexdigest() != result.get("draft_sha256"):
-        raise ValueError("纪要内容与模型生成版本不一致，请重新判断")
-    base = _base()
-    root_path = _safe(base, result["root"])
-    target = _safe(root_path, result["filename"])
-    root_path.mkdir(parents=True, exist_ok=True)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_name(target.name + ".tmp")
-    temp.write_text(content, encoding="utf-8")
-    os.replace(temp, target)
-    digest_value = hashlib.sha256(target.read_bytes()).hexdigest()
-    updated = dict(result)
-    updated["receipt"] = [
-        {
-            "op": "write",
-            "path": str(target.relative_to(base)),
-            "bytes": target.stat().st_size,
-            "sha256": digest_value,
+def model_provenance(runs: list[dict[str, Any]], settings: dict[str, Any]) -> dict[str, Any]:
+    """Derive export facts from actual runs; never hardcode a model-send claim."""
+    attempted = [run for run in runs if str(run.get("send_digest", ""))]
+    succeeded = [run for run in attempted if run.get("status") == "succeeded"]
+    failed = [run for run in attempted if run.get("status") == "failed"]
+    endpoint = urlparse(str(settings.get("base_url", "")).strip())
+    host = (endpoint.hostname or "").lower()
+    loopback = host in {"127.0.0.1", "localhost", "::1"}
+    source = "local"
+    if settings.get("mode") == "byok":
+        source = "user_configured_byok" if settings.get("has_key") else "byok_without_key"
+    if not attempted:
+        real_model_sent: bool | str = False
+        basis = "no_run"
+    elif loopback:
+        real_model_sent = False
+        basis = "loopback_endpoint"
+    else:
+        real_model_sent = "unknown"
+        basis = "app_cannot_distinguish_remote_provider"
+    requested = sorted({str(run.get("requested_model", "")) for run in attempted if run.get("requested_model")})
+    actual = sorted({str(run.get("actual_model", "")) for run in attempted if run.get("actual_model")})
+    return {
+        "model_request_attempted": bool(attempted),
+        "model_request_sent": bool(succeeded),
+        "model_request_succeeded": bool(succeeded),
+        "model_request_failed": bool(failed),
+        "model_request_sent_basis": "succeeded_run" if succeeded else ("failed_attempt_only" if failed else "no_run"),
+        "model_request_count": len(attempted),
+        "model_endpoint": {
+            "source": source,
+            "host": host,
+            "synthetic_loopback": loopback,
         },
-        {
-            "op": "list",
-            "files": sorted(str(p.relative_to(base)) for p in root_path.rglob("*") if p.is_file()),
-        },
-    ]
-    updated["status"] = "completed"
-    updated["summary"] = f"{result['task']}: 已写入 {target.relative_to(base)} ({target.stat().st_size} B)"
-    return updated
+        "requested_models": requested,
+        "actual_models": actual,
+        "real_model_sent": real_model_sent,
+        "real_model_sent_basis": basis,
+        "key_material_included": False,
+        "root_scope_required": True,
+        "model_gate_required": True,
+        "write_after_user_confirmation": True,
+    }
 
 
 def run_tool(record: dict[str, Any], tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -345,4 +518,12 @@ def demo() -> dict[str, Any]:
         judged_by_model="demo",
     )
     approved = act({"result": reviewed}, "approve", {})
-    return {"created": created, "generated": generated, "reviewed": reviewed, "completed": _execute(approved)}
+    import tempfile
+
+    from .store import Store
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp) / "app.db")
+        saved = store.save(KIND, created, approved)
+        completed = execute(store, saved)
+    return {"created": created, "generated": generated, "reviewed": reviewed, "completed": completed}

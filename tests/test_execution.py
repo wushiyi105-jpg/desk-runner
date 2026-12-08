@@ -1,0 +1,181 @@
+"""DSR-R1 write-intent, concurrency and recovery tests."""
+
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app import domain
+from app.store import ConflictError, Store
+
+BODY = (
+    "## 议题\n- 登录改版\n- 埋点补齐\n\n## 结论\n本周完成埋点补齐，下周进入灰度。\n\n"
+    "## 行动项\n- 会议时间：2026-12-07；主持人：张宁；记录：AI 助理。\n"
+    "- 王敏：周五前完成埋点补齐。\n- 李哲：周五前提交灰度名单。\n"
+)
+PAYLOAD = {
+    "task": "产品周会纪要",
+    "root": "meeting-notes",
+    "filename": "weekly.md",
+    "transcript": "讨论登录改版和埋点补齐。王敏负责埋点，周五前完成。",
+    "requirements": "包含议题、结论、行动项。",
+}
+JUDGED = {
+    "verdict": "usable",
+    "risk": "low",
+    "confidence": 0.9,
+    "findings": [{"qid": "required", "finding": "三节齐全。"}],
+    "missing": [],
+    "next_action": "采用。",
+}
+
+
+class ExecutionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["DESK_ROOT"] = self.tmp.name
+        self.db_path = Path(self.tmp.name) / "app.db"
+        self.store = Store(self.db_path)
+
+    def tearDown(self):
+        self.store = None
+        self.tmp.cleanup()
+        os.environ.pop("DESK_ROOT", None)
+
+    def approved(self):
+        created = domain.create(PAYLOAD)
+        generated = domain.apply_generated(created, {"title": "纪要", "body": BODY}, generated_by_model="synthetic")
+        reviewed = domain.apply_judge(generated, JUDGED, judged_by_model="synthetic")
+        approved = domain.act({"result": reviewed}, "approve", {})
+        return self.store.save(domain.KIND, PAYLOAD, approved)
+
+    def test_claim_then_write_then_complete_and_duplicate_is_refused(self):
+        record = self.approved()
+        completed = domain.execute(self.store, record)
+        self.assertEqual(completed["result"]["status"], "completed")
+        target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
+        self.assertTrue(target.is_file())
+        receipt = completed["result"]["receipt"][0]
+        intent = self.store.list_write_intents("committed")[0]
+        self.assertEqual(receipt["write_id"], intent["id"])
+        self.assertEqual(receipt["sha256"], intent["content_sha256"])
+        before = target.read_bytes()
+        with self.assertRaises(ValueError):
+            domain.execute(self.store, self.store.get(record["id"]))
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(len(self.store.list_write_intents("pending")), 0)
+
+    def test_archive_before_execute_never_writes(self):
+        record = self.approved()
+        archived = domain.act(record, "archive", {})
+        self.store.update_result(record["id"], archived, expected_version=record["version"])
+        with self.assertRaises(ConflictError):
+            domain.execute(self.store, record)
+        self.assertFalse((Path(self.tmp.name) / "meeting-notes" / "weekly.md").exists())
+
+    def test_archive_after_write_claim_is_rejected(self):
+        record = self.approved()
+        intent = self.store.begin_execute(record, domain.prepare_execute(record))
+        writing = self.store.get(record["id"])
+        with self.assertRaises(ValueError):
+            domain.act(writing, "archive", {})
+        self.assertFalse((Path(self.tmp.name) / "meeting-notes" / "weekly.md").exists())
+        self.store.fail_execute(intent["id"], "测试回滚")
+        self.assertEqual(self.store.get(record["id"])["result"]["status"], "approved")
+
+    def test_replace_failure_restores_file_and_allows_retry(self):
+        record = self.approved()
+        target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("旧纪要", encoding="utf-8")
+        with patch("app.domain.os.replace", side_effect=OSError("替换失败")):
+            with self.assertRaises(OSError):
+                domain.execute(self.store, record)
+        current = self.store.get(record["id"])
+        self.assertEqual(current["result"]["status"], "approved")
+        self.assertIn("替换失败", current["result"]["write_error"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "旧纪要")
+        failed = self.store.list_write_intents("failed")
+        self.assertEqual(len(failed), 1)
+        self.assertFalse(list(target.parent.glob("*.tmp")))
+        retried = domain.execute(self.store, current)
+        self.assertEqual(retried["result"]["status"], "completed")
+
+    def test_db_commit_failure_recovers_from_durable_intent(self):
+        record = self.approved()
+        with patch.object(self.store, "complete_execute", side_effect=RuntimeError("提交失败")):
+            with self.assertRaises(ConflictError):
+                domain.execute(self.store, record)
+        pending = self.store.list_write_intents("pending")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(self.store.get(record["id"])["result"]["status"], "writing")
+        target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
+        self.assertEqual(target.read_text(encoding="utf-8"), BODY)
+
+        recovered_store = Store(self.db_path)
+        recovered = recovered_store.get(record["id"])
+        self.assertEqual(recovered["result"]["status"], "completed")
+        self.assertEqual(recovered["result"]["write_recovery"]["recovered"], True)
+        self.assertEqual(recovered["result"]["receipt"][0]["write_id"], pending[0]["id"])
+        self.assertEqual(len(recovered_store.list_write_intents("committed")), 1)
+
+    def test_concurrent_execute_one_winner_and_one_conflict(self):
+        record = self.approved()
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(domain.execute(self.store, record))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(len(results), 1, errors)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIsInstance(errors[0], (ConflictError, ValueError))
+        completed = self.store.get(record["id"])
+        self.assertEqual(completed["result"]["status"], "completed")
+        self.assertEqual(len(self.store.list_write_intents("committed")), 1)
+        self.assertEqual(len(self.store.list_write_intents("pending")), 0)
+        self.assertTrue((Path(self.tmp.name) / "meeting-notes" / "weekly.md").is_file())
+
+    def test_model_provenance_is_derived_not_hardcoded(self):
+        loopback = domain.model_provenance(
+            [{"status": "succeeded", "send_digest": "d", "requested_model": "m", "actual_model": "m"}],
+            {"mode": "byok", "base_url": "http://127.0.0.1:9999/v1", "has_key": True},
+        )
+        self.assertTrue(loopback["model_request_sent"])
+        self.assertFalse(loopback["real_model_sent"])
+        self.assertTrue(loopback["model_endpoint"]["synthetic_loopback"])
+
+        remote = domain.model_provenance(
+            [{"status": "succeeded", "send_digest": "d", "requested_model": "m", "actual_model": "m"}],
+            {"mode": "byok", "base_url": "https://api.example.com/v1", "has_key": True},
+        )
+        self.assertEqual(remote["real_model_sent"], "unknown")
+        self.assertEqual(remote["model_endpoint"]["source"], "user_configured_byok")
+
+        failed = domain.model_provenance(
+            [{"status": "failed", "send_digest": "d", "requested_model": "m", "actual_model": ""}],
+            {"mode": "byok", "base_url": "https://api.example.com/v1", "has_key": True},
+        )
+        self.assertTrue(failed["model_request_attempted"])
+        self.assertTrue(failed["model_request_failed"])
+        self.assertFalse(failed["model_request_sent"])
+
+        empty = domain.model_provenance([], {"mode": "local", "base_url": ""})
+        self.assertFalse(empty["model_request_sent"])
+        self.assertFalse(empty["real_model_sent"])
+
+
+if __name__ == "__main__":
+    unittest.main()

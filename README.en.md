@@ -2,20 +2,21 @@
 
 Draft meeting minutes inside a scoped directory: the model writes the draft, the program enforces the boundary, and files are written only after explicit user approval.
 
-## What 0.2.0 does
+## What 0.3.0 does
 
 - Creating a task stores only the task name, scoped subdirectory, Markdown filename, transcript and requirements. Status is `draft`; no file is written.
 - `generate` asks the model for Markdown minutes. The program requires at least 80 characters and a `## ` section, then stores the draft with its SHA-256.
 - `judge` classifies the draft as `usable / needs_work / blocked`; only `usable` can be approved.
-- The user approves, then explicitly writes. The program re-checks the path and content hash, writes atomically, and returns bytes, SHA-256 and a directory listing.
+- The user approves, then explicitly writes. The write is claimed by the store before any file mutation, uses a unique temporary file and a durable intent, restores on replace failure, and recovers a failed DB commit on restart.
 - `explain` explains the decision; `observe` may call `list_workspace / read_file / check_scope / finish` for at most 4 steps.
 - Every model request stops at a preview page showing endpoint, model, prompts, output limit and timeout.
 - A config or record change invalidates the pending request with HTTP 409; there is no silent retry or model fallback.
 - BYOK keys are encrypted with AES-GCM and never rendered, exported or written to run output.
+- Export derives model-call facts from actual runs: attempts, success/failure, requested and actual model, and endpoint source. A remote endpoint that cannot be classified is `unknown`, never a hardcoded “not sent”.
 
 ## Status flow
 
-`draft → generated → reviewed → approved → completed`
+`draft → generated → reviewed → approved → writing → completed`
 
 A `needs_work` or `blocked` verdict cannot be approved. `archived` is available only after generation.
 

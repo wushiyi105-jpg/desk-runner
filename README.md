@@ -2,20 +2,22 @@
 
 在限定目录内生成会议纪要：模型起草、程序守边界、用户确认后写盘。
 
-## 0.2.0 能做什么
+## 0.3.0 能做什么
 
 - 新建任务只保存任务名、限定子目录、纪要文件名、会议原文与要求，状态为 `draft`，不写文件。
 - `generate` 让模型生成 Markdown 纪要正文；程序校验不少于 80 字且包含 `## ` 小节，保存草稿与 SHA-256。
 - `judge` 让模型判断 `usable / needs_work / blocked`；只有 `usable` 才能进入采用。
 - 用户先点“采用这份纪要”，再点“写入限定目录”；程序再次校验路径与内容 SHA，写入后返回字节数、SHA-256 和目录文件清单。
+- 写入先由存储领取并记录唯一写入意图，文件落盘后补记完成状态；替换失败回滚，数据库提交失败由启动恢复补齐，重复或并发写入不会先改文件。
 - `explain` 解释判断依据；`observe` 在最多 4 步内调用 `list_workspace / read_file / check_scope / finish`。
 - 每次模型调用先进入预览页，展示端点、模型、系统提示、用户输入、输出上限与超时；确认后才发送。
 - 配置或记录在确认前发生变化，返回 409 并作废原请求，不静默重试、不自动换模型。
 - BYOK Key 使用 AES-GCM 加密保存，页面、导出和运行输出均不回显明文。
+- 导出从实际 run 派生模型调用事实：有无尝试、成功/失败、请求与实际模型、端点来源；远端无法判定真实/合成时写 `unknown`，不固定声称未调用。
 
 ## 状态流
 
-`draft → generated → reviewed → approved → completed`
+`draft → generated → reviewed → approved → writing → completed`
 
 模型判断 `needs_work` 时进入 `needs_work`，`blocked` 时进入 `blocked`；两者都不能采用。`archived` 只允许在生成后归档。
 
