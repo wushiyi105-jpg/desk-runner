@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+LOGGER = logging.getLogger(__name__)
 
 TITLE = "Desk Runner"
 TAGLINE = "在限定目录内生成会议纪要，模型起草、程序守边界、用户确认后写盘。"
@@ -326,11 +329,11 @@ def execute(store: Any, record: dict[str, Any], expected_version: int | None = N
         try:
             _restore_previous(intent, target)
         except Exception:
-            pass
+            LOGGER.exception("恢复旧文件失败")
         try:
             store.fail_execute(intent["id"], str(exc), fallback_result=_failed_result(intent, str(exc)))
         except Exception:
-            pass
+            LOGGER.exception("回滚写入状态失败")
         raise
     try:
         completed = _completion_result(intent, target, recovered=False)
@@ -356,11 +359,11 @@ def recover_executions(store: Any, base: Path | None = None) -> list[str]:
                     recovered.append(intent["id"])
                     continue
                 except Exception:
-                    pass
+                    LOGGER.exception("恢复完成写入失败")
             try:
                 _restore_previous(intent, target)
             except Exception:
-                pass
+                LOGGER.exception("恢复旧文件失败")
             try:
                 store.fail_execute(
                     intent["id"],
@@ -370,8 +373,9 @@ def recover_executions(store: Any, base: Path | None = None) -> list[str]:
                     ),
                 )
             except Exception:
-                pass
+                LOGGER.exception("回滚恢复状态失败")
         except Exception:
+            LOGGER.exception("恢复写入意图失败")
             continue
     return recovered
 
@@ -526,4 +530,4 @@ def demo() -> dict[str, Any]:
         store = Store(Path(tmp) / "app.db")
         saved = store.save(KIND, created, approved)
         completed = execute(store, saved)
-    return {"created": created, "generated": generated, "reviewed": reviewed, "completed": completed}
+    return {"created": created, "generated": generated, "reviewed": reviewed, "completed": completed["result"]}

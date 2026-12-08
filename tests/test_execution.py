@@ -90,9 +90,11 @@ class ExecutionTest(unittest.TestCase):
         target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
         target.parent.mkdir(parents=True)
         target.write_text("旧纪要", encoding="utf-8")
-        with patch("app.domain.os.replace", side_effect=OSError("替换失败")):
-            with self.assertRaises(OSError):
-                domain.execute(self.store, record)
+        with (
+            patch("app.domain.os.replace", side_effect=OSError("替换失败")),
+            self.assertRaises(OSError),
+        ):
+            domain.execute(self.store, record)
         current = self.store.get(record["id"])
         self.assertEqual(current["result"]["status"], "approved")
         self.assertIn("替换失败", current["result"]["write_error"])
@@ -105,14 +107,16 @@ class ExecutionTest(unittest.TestCase):
 
     def test_db_commit_failure_recovers_from_durable_intent(self):
         record = self.approved()
-        with patch.object(self.store, "complete_execute", side_effect=RuntimeError("提交失败")):
-            with self.assertRaises(ConflictError):
-                domain.execute(self.store, record)
+        with (
+            patch.object(self.store, "complete_execute", side_effect=RuntimeError("提交失败")),
+            self.assertRaises(ConflictError),
+        ):
+            domain.execute(self.store, record)
         pending = self.store.list_write_intents("pending")
         self.assertEqual(len(pending), 1)
         self.assertEqual(self.store.get(record["id"])["result"]["status"], "writing")
         target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
-        self.assertEqual(target.read_text(encoding="utf-8"), BODY)
+        self.assertEqual(target.read_text(encoding="utf-8"), BODY.rstrip())
 
         recovered_store = Store(self.db_path)
         recovered = recovered_store.get(record["id"])

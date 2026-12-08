@@ -70,10 +70,10 @@ class DeskRunnerTest(unittest.TestCase):
         self.assertEqual(approved["status"], "approved")
         saved = self.store.save(domain.KIND, PAYLOAD, approved)
         completed = domain.execute(self.store, saved)
-        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["result"]["status"], "completed")
         target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
         self.assertTrue(target.exists())
-        self.assertEqual(completed["receipt"][0]["bytes"], target.stat().st_size)
+        self.assertEqual(completed["result"]["receipt"][0]["bytes"], target.stat().st_size)
 
     def test_rule_draft_cannot_be_approved(self):
         created = domain.create(PAYLOAD)
