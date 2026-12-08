@@ -2,23 +2,23 @@
 
 Draft meeting minutes inside a scoped directory: the model writes the draft, the program enforces the boundary, and files are written only after explicit user approval.
 
-## What 0.3.0 does
+## What 0.3.1 does
 
 - Creating a task stores only the task name, scoped subdirectory, Markdown filename, transcript and requirements. Status is `draft`; no file is written.
 - `generate` asks the model for Markdown minutes. The program requires at least 80 characters and a `## ` section, then stores the draft with its SHA-256.
 - `judge` classifies the draft as `usable / needs_work / blocked`; only `usable` can be approved.
-- The user approves, then explicitly writes. The write is claimed by the store before any file mutation, uses a unique temporary file and a durable intent, restores on replace failure, and recovers a failed DB commit on restart.
+- The user approves, then explicitly writes. The write is claimed by the store before any file mutation, uses a unique temporary file and a durable intent, restores exact previous bytes on replace failure, and recovers a failed DB commit on restart. A failed or conflicting restore preserves the scene as `recovery_required` instead of claiming a rollback.
 - `explain` explains the decision; `observe` may call `list_workspace / read_file / check_scope / finish` for at most 4 steps.
 - Every model request stops at a preview page showing endpoint, model, prompts, output limit and timeout.
 - A config or record change invalidates the pending request with HTTP 409; there is no silent retry or model fallback.
 - BYOK keys are encrypted with AES-GCM and never rendered, exported or written to run output.
-- Export derives model-call facts from actual runs: attempts, success/failure, requested and actual model, and endpoint source. A remote endpoint that cannot be classified is `unknown`, never a hardcoded “not sent”.
+- Export derives facts fixed on each run: request attempt, sent/response, model-call success, product validation, requested and actual model, and endpoint source. Later settings changes never rewrite history; a loopback endpoint is not automatically synthetic, and unverifiable identity is `unknown`.
 
 ## Status flow
 
 `draft → generated → reviewed → approved → writing → completed`
 
-A `needs_work` or `blocked` verdict cannot be approved. `archived` is available only after generation.
+A failed restore enters `recovery_required` with the pending intent and scene preserved; a verified retry returns to `approved`. A `needs_work` or `blocked` verdict cannot be approved. `archived` is available only after generation.
 
 ## Run locally
 

@@ -1,7 +1,9 @@
 import json
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from app import ai
+from app import ai, model
 
 BODY = (
     "## 议题\n- 登录改版\n- 埋点补齐\n\n## 结论\n本周完成埋点补齐，下周进入灰度。\n\n"
@@ -79,6 +81,41 @@ class AITest(unittest.TestCase):
             ai.parse_output("generate", "not json")
         with self.assertRaises(ai.AIError):
             ai.parse_output("unknown", "{}")
+
+    def test_http_response_with_bad_json_records_sent_but_not_model_success(self):
+        class BadJSON(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"not-json")
+
+            def log_message(self, fmt, *args):
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), BadJSON)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            settings = {
+                "base_url": f"http://127.0.0.1:{httpd.server_address[1]}/v1",
+                "api_key": "sk-test",
+                "model_name": "m",
+                "timeout_seconds": 5,
+                "max_output_tokens": 100,
+            }
+            with self.assertRaises(model.ModelError) as ctx:
+                model.complete(settings, [{"role": "user", "content": "hi"}])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+        facts = ctx.exception.facts
+        self.assertTrue(facts["request_attempted"])
+        self.assertTrue(facts["request_sent"])
+        self.assertTrue(facts["response_received"])
+        self.assertFalse(facts["model_call_succeeded"])
 
 
 if __name__ == "__main__":

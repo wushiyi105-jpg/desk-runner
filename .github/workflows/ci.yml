@@ -93,7 +93,7 @@ jobs:
           cat "$LOG"
           cat "$HEALTH"
           test "$ok" = "1"
-          python -c "import json, pathlib; d=json.loads(pathlib.Path('$HEALTH').read_text(encoding='utf-8')); assert d['ok'] is True and d['version'] == '0.3.0', d"
+          python -c "import json, pathlib; d=json.loads(pathlib.Path('$HEALTH').read_text(encoding='utf-8')); assert d['ok'] is True and d['version'] == '0.3.1', d"
       - name: Record wheel runtime evidence
         if: always()
         working-directory: ${{ runner.temp }}
@@ -143,9 +143,10 @@ jobs:
           import json
           from pathlib import Path
           m = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
-          assert m["version"] == "0.3.0", m["version"]
+          assert m["version"] == "0.3.1", m["version"]
           assert m["horizontal_overflow"] is False
-          assert m["real_model_sent"] is False
+          assert m["real_model_sent"] == "unknown"
+          assert m["non_loopback_hosts_observed"] is False
           assert m["synthetic_model_calls"] == 6, m["synthetic_model_calls"]
           assert m["byok_runs"] == 6, m["byok_runs"]
           assert m["local_runs"] == 0, m["local_runs"]
@@ -165,16 +166,29 @@ jobs:
           assert m["observe"]["tools"] == ["list_workspace", "check_scope", "finish"], m["observe"]
           assert m["observe"]["check_scope_inside"] is False
           assert m["observe"]["confirmations"] == 3
+          assert m["recovery_failure"]["status"] == "recovery_required"
+          assert m["recovery_failure"]["intent_state"] == "pending"
+          assert m["recovery_failure"]["target_exists"] is False
+          assert m["recovery_retry"]["status"] == "approved"
+          assert m["recovery_retry"]["target_bytes"] == "fffe6f6c642d6279746573"
+          assert m["recovery_retry"]["pending_intents"] == 0
           assert m["export"]["boundary"]["key_material_included"] is False
           assert m["export"]["boundary"]["model_request_sent"] is True
           assert m["export"]["boundary"]["model_request_succeeded"] is True
+          assert m["export"]["boundary"]["model_validation_succeeded"] is True
           assert m["export"]["boundary"]["model_request_failed"] is False
-          assert m["export"]["boundary"]["real_model_sent"] is False
-          assert m["export"]["boundary"]["model_endpoint"]["synthetic_loopback"] is True
+          assert m["export"]["boundary"]["real_model_sent"] == "unknown"
+          assert m["export"]["boundary"]["model_endpoint"]["host"] == "127.0.0.1"
+          assert m["export"]["boundary"]["model_endpoint"]["loopback_endpoint"] is True
+          assert m["export"]["boundary"]["model_endpoint"]["synthetic_loopback"] == "unknown"
           assert m["export"]["boundary"]["model_endpoint"]["source"] == "user_configured_byok"
+          assert m["export_after_settings_change"]["endpoint_host"] == "127.0.0.1"
+          assert m["export_after_settings_change"]["real_model_sent"] == "unknown"
+          assert m["export_after_settings_change"]["synthetic_loopback"] == "unknown"
+          assert m["export_after_settings_change"]["requested_models"] == ["synthetic-minutes"]
           assert m["export"]["key_material_included"] is False
           assert all(item["path"] == "/v1/chat/completions" for item in m["synthetic_http_targets"]), m["synthetic_http_targets"]
-          assert len(m["files"]) >= 20, len(m["files"])
+          assert len(m["files"]) >= 27, len(m["files"])
           print("evidence ok", len(m["files"]), m["synthetic_model_calls"])
           PY
       - name: Upload UI evidence

@@ -310,10 +310,32 @@ def confirm(store: Any, pending_id: str, item: dict[str, Any]) -> dict[str, Any]
     if settings.get("mode") != "byok" or not settings.get("api_key"):
         raise AIError("BYOK 配置不可用")
     claimed = store.claim_pending(pending_id, int(settings["daily_limit"]))
+    facts = {
+        **domain.endpoint_facts(
+            str(settings.get("base_url", "")),
+            "user_configured_byok" if settings.get("has_key") else "byok_without_key",
+        ),
+        "request_attempted": True,
+        "request_sent": "unknown",
+        "response_received": False,
+        "model_call_succeeded": False,
+        "validation_succeeded": False,
+    }
     try:
         result = model.complete(settings, claimed["request"]["messages"])
+        result_facts = result.get("facts") or {}
+        facts.update(result_facts)
+        if "request_sent" not in result_facts:
+            facts.update(
+                {
+                    "request_sent": True,
+                    "response_received": True,
+                    "model_call_succeeded": True,
+                }
+            )
         parsed = parse_output(claimed["capability"], result["content"])
         record_result = _record_result(item, claimed["capability"], parsed, result["actual_model"])
+        facts["validation_succeeded"] = True
         if claimed["capability"] == "observe":
             tool = parsed["action"]
             tool_result = domain.run_tool(item, tool, parsed.get("args") or {})
@@ -335,6 +357,7 @@ def confirm(store: Any, pending_id: str, item: dict[str, Any]) -> dict[str, Any]
                     input_tokens=result["input_tokens"],
                     output_tokens=result["output_tokens"],
                     input_data=claimed["request"],
+                    send_facts=facts,
                 )
                 return {"kind": "run", "run": run}
             if len(history) >= 4:
@@ -358,6 +381,7 @@ def confirm(store: Any, pending_id: str, item: dict[str, Any]) -> dict[str, Any]
                 latency_ms=result["latency_ms"],
                 input_tokens=result["input_tokens"],
                 output_tokens=result["output_tokens"],
+                send_facts=facts,
             )
             return {"kind": "pending", "pending": next_pending, "tool": tool}
         run = store.finish_pending(
@@ -371,11 +395,15 @@ def confirm(store: Any, pending_id: str, item: dict[str, Any]) -> dict[str, Any]
             record_result=record_result,
             requested_model=result["requested_model"],
             actual_model=result["actual_model"],
+            send_facts=facts,
         )
         return {"kind": "run", "run": run}
     except (AIError, ConflictError, BudgetError, ValueError) as exc:
-        store.fail_pending(pending_id, str(exc), claimed.get("claim_token", ""))
+        store.fail_pending(pending_id, str(exc), claimed.get("claim_token", ""), send_facts=facts)
         raise
     except Exception as exc:
-        store.fail_pending(pending_id, str(exc), claimed.get("claim_token", ""))
+        error_facts = getattr(exc, "facts", None)
+        if isinstance(error_facts, dict):
+            facts.update(error_facts)
+        store.fail_pending(pending_id, str(exc), claimed.get("claim_token", ""), send_facts=facts)
         raise AIError(f"模型调用失败: {exc}") from exc

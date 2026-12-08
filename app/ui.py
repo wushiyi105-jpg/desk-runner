@@ -54,7 +54,7 @@ h1{{font-size:clamp(24px,3vw,34px);line-height:1.2;margin:0 0 6px}} h2{{font-siz
 label{{display:block;font-weight:650;margin:12px 0 0;font-size:14px}} input,textarea,select{{width:100%;margin-top:6px;padding:10px 11px;border:1px solid #cbd6e5;border-radius:9px;font:inherit;background:#fff}}
 textarea{{resize:vertical}} .form-actions{{margin-top:16px;display:flex;gap:8px;flex-wrap:wrap}}
 .badge{{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700;background:#eef2f8;color:#475569;white-space:nowrap}}
-.badge-generated{{background:#e8efff;color:#2457d6}} .badge-reviewed,.badge-completed,.badge-approved{{background:#e4f7ee;color:var(--green)}} .badge-needs_work{{background:#fff3d6;color:var(--amber)}} .badge-blocked{{background:#ffe7e4;color:var(--red)}} .badge-archived{{background:#eef2f8;color:#64748b}}
+.badge-generated{{background:#e8efff;color:#2457d6}} .badge-reviewed,.badge-completed,.badge-approved{{background:#e4f7ee;color:var(--green)}} .badge-needs_work{{background:#fff3d6;color:var(--amber)}} .badge-blocked,.badge-recovery_required{{background:#ffe7e4;color:var(--red)}} .badge-archived{{background:#eef2f8;color:#64748b}}
 table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:top}} th{{font-size:12px;color:var(--muted);font-weight:700}} .table-wrap{{overflow-x:auto}}
 pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:10px;overflow:auto;font-size:12px;line-height:1.5}}
 .code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}} .pill{{display:inline-block;padding:2px 8px;border-radius:999px;background:#eef2f8;font-size:11px;margin:2px 4px 2px 0}}
@@ -175,7 +175,11 @@ def action_forms(record: dict[str, Any]) -> str:
         forms.append(
             f'<form method="post" action="/app/tasks/{esc(record["id"])}/act"><input type="hidden" name="action" value="execute"><button class="btn" type="submit">写入限定目录</button></form>'
         )
-    if status not in {"draft", "generated", "archived", "writing"}:
+    if status == "recovery_required":
+        forms.append(
+            f'<form method="post" action="/app/tasks/{esc(record["id"])}/recover"><button class="btn" type="submit">重试恢复旧文件</button></form>'
+        )
+    if status not in {"draft", "generated", "archived", "writing", "recovery_required"}:
         forms.append(
             f'<form method="post" action="/app/tasks/{esc(record["id"])}/act"><input type="hidden" name="action" value="archive"><button class="btn ghost" type="submit">归档</button></form>'
         )
@@ -212,6 +216,13 @@ def detail_page(record: dict[str, Any], runs: list[dict[str, Any]], pendings: li
     draft = f'<pre>{esc(content)}</pre>' if content else '<div class="empty">尚未生成纪要正文。模型生成后才会出现草稿。</div>'
     receipt = result.get("receipt") or []
     receipt_html = f'<pre>{esc(json.dumps(receipt, ensure_ascii=False, indent=2))}</pre>' if receipt else '<div class="empty">尚未写入文件。</div>'
+    write_error = str(result.get("write_error") or "")
+    write_html = (
+        f'<div class="card"><h3>写入状态</h3><p>{esc(write_error)}</p>'
+        '<p class="small muted">恢复失败时不会显示“已回滚”；文件现场保留，任务保持待恢复状态。</p></div>'
+        if write_error and result.get("status") in {"approved", "recovery_required", "writing"}
+        else ""
+    )
     runs_html = "".join(
         f'<div class="row"><div><a href="/app/ai/runs/{esc(run["id"])}">{esc(ai.CAP_LABELS.get(run["capability"], run["capability"]))}</a><div class="small muted">{esc(run["created_at"])} · {esc(run["model"])}</div></div><span class="badge">{esc(run["status"])}</span></div>'
         for run in runs[:8]
@@ -226,6 +237,7 @@ def detail_page(record: dict[str, Any], runs: list[dict[str, Any]], pendings: li
 <div class="split"><div>
 <div class="card"><h3>目录与文件</h3><dl class="kv"><dt>限定目录</dt><dd class="code">{esc(result.get("root"))}</dd><dt>纪要文件</dt><dd class="code">{esc(result.get("filename"))}</dd><dt>生成模型</dt><dd class="code">{esc(result.get("generated_by_model") or "尚未生成")}</dd><dt>判断模型</dt><dd class="code">{esc(result.get("judged_by_model") or "尚未判断")}</dd></dl></div>
 <div class="card"><h3>模型生成的纪要草稿</h3>{draft}</div>
+{write_html}
 <div class="card"><h3>写入回执</h3>{receipt_html}</div>
 <div class="card"><h3>模型运行</h3><div class="list">{runs_html}</div></div>
 </div><div>

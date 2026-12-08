@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -15,7 +16,7 @@ LOGGER = logging.getLogger(__name__)
 TITLE = "Desk Runner"
 TAGLINE = "在限定目录内生成会议纪要，模型起草、程序守边界、用户确认后写盘。"
 KIND = "desk_task"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 FIELDS = [
     {
@@ -93,6 +94,7 @@ STATUS_LABELS = {
     "approved": "已采用",
     "writing": "写入中",
     "completed": "已写入",
+    "recovery_required": "恢复失败·保留现场",
     "archived": "已归档",
 }
 
@@ -116,6 +118,26 @@ def _safe(base: Path, relative: str) -> Path:
     if target != base and base not in target.parents:
         raise ValueError("路径越界")
     return target
+
+
+def target_key(relative: str) -> str:
+    """Stable, case-insensitive key for coordinating one physical target."""
+    text = str(relative or "").strip().replace("\\", "/")
+    key = posixpath.normpath(text)
+    while key.startswith("./"):
+        key = key[2:]
+    return key.casefold()
+
+
+def endpoint_facts(base_url: str, source: str) -> dict[str, Any]:
+    """Record non-sensitive endpoint facts at call time; never persist credentials."""
+    parsed = urlparse(str(base_url or "").strip())
+    return {
+        "endpoint_scheme": parsed.scheme,
+        "endpoint_host": (parsed.hostname or "").lower(),
+        "endpoint_port": parsed.port or "",
+        "endpoint_source": source,
+    }
 
 
 def digest(value: Any) -> str:
@@ -238,27 +260,55 @@ def prepare_execute(record: dict[str, Any]) -> dict[str, Any]:
     previous_bytes = target.read_bytes() if previous_exists else b""
     previous_content = previous_bytes.decode("utf-8", "replace") if previous_exists else ""
     return {
-        "target": str(target.relative_to(base)),
+        "target": target.relative_to(base).as_posix(),
         "content": content,
         "content_sha256": content_sha256,
         "previous_exists": previous_exists,
         "previous_content": previous_content,
+        "previous_bytes": previous_bytes,
         "previous_sha256": hashlib.sha256(previous_bytes).hexdigest() if previous_exists else "",
     }
 
 
+class RecoveryConflict(RuntimeError):
+    pass
+
+
 def _restore_previous(intent: dict[str, Any], target: Path) -> None:
+    """Restore the exact previous bytes, refusing to overwrite third-party content.
+
+    A missing target with a recorded previous file is restored. A target that is
+    neither the new content nor the recorded previous content is left untouched
+    and raised as a conflict; recovery must never overwrite an unrelated file.
+    """
     current_exists = target.is_file()
     current_sha256 = hashlib.sha256(target.read_bytes()).hexdigest() if current_exists else ""
     if intent["previous_exists"]:
-        if current_sha256 != intent["previous_sha256"]:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            temp = target.with_name(f"{target.name}.restore.{intent['id']}.tmp")
-            temp.write_text(intent["previous_content"], encoding="utf-8")
+        if current_exists and current_sha256 == intent["previous_sha256"]:
+            return
+        if current_exists and current_sha256 != intent["content_sha256"]:
+            raise RecoveryConflict("目标文件内容已变化，未覆盖第三方内容")
+        source = intent.get("previous_bytes")
+        if source is None or not intent.get("previous_bytes_exact", True):
+            source = str(intent.get("previous_content", "")).encode("utf-8")
+            if hashlib.sha256(source).hexdigest() != intent["previous_sha256"]:
+                raise RecoveryConflict("缺少原始字节，拒绝用文本替换恢复")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(f"{target.name}.restore.{intent['id']}.tmp")
+        temp.write_bytes(source)
+        try:
             os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+        restored_sha256 = hashlib.sha256(target.read_bytes()).hexdigest()
+        if restored_sha256 != intent["previous_sha256"]:
+            raise RecoveryConflict("恢复后文件摘要与旧文件不一致")
         return
     if current_exists and current_sha256 == intent["content_sha256"]:
         target.unlink()
+        return
+    if current_exists:
+        raise RecoveryConflict("目标文件不是本次写入内容，未删除第三方内容")
 
 
 def _completion_result(intent: dict[str, Any], target: Path, *, recovered: bool) -> dict[str, Any]:
@@ -326,12 +376,20 @@ def execute(store: Any, record: dict[str, Any], expected_version: int | None = N
             temp.unlink()
         except OSError:
             pass
+        restore_error: Exception | None = None
         try:
             _restore_previous(intent, target)
-        except Exception:
-            LOGGER.exception("恢复旧文件失败")
+        except Exception as restore_exc:
+            restore_error = restore_exc
+            LOGGER.exception("恢复旧文件失败，保留现场")
         try:
-            store.fail_execute(intent["id"], str(exc), fallback_result=_failed_result(intent, str(exc)))
+            if restore_error is None:
+                store.fail_execute(intent["id"], str(exc), fallback_result=_failed_result(intent, str(exc)))
+            else:
+                store.mark_recovery_required(
+                    intent["id"],
+                    f"写入失败：{exc}；恢复旧文件失败：{restore_error}",
+                )
         except Exception:
             LOGGER.exception("回滚写入状态失败")
         raise
@@ -343,10 +401,17 @@ def execute(store: Any, record: dict[str, Any], expected_version: int | None = N
 
 
 def recover_executions(store: Any, base: Path | None = None) -> list[str]:
-    """Reconcile durable write intents after a crash or failed DB commit."""
+    """Reconcile durable write intents after a crash or failed DB commit.
+
+    Recovery never claims success unless the original bytes are verified. If the
+    target changed to unrelated content, or the restore cannot be completed, the
+    task stays ``recovery_required`` with its pending intent so a later start or
+    an explicit retry can continue from the preserved scene.
+    """
     base_path = Path(base or _base())
     recovered: list[str] = []
     for intent in store.list_write_intents("pending"):
+        target = None
         try:
             target = _safe(base_path, intent["target"])
             current_sha256 = (
@@ -360,22 +425,34 @@ def recover_executions(store: Any, base: Path | None = None) -> list[str]:
                     continue
                 except Exception:
                     LOGGER.exception("恢复完成写入失败")
+                    store.mark_recovery_required(intent["id"], "恢复完成写入失败，现场已保留")
+                    continue
+            if intent["previous_exists"] and current_sha256 == intent["previous_sha256"]:
+                message = "启动恢复：文件已是旧内容，未覆盖"
+                store.fail_execute(intent["id"], message, fallback_result=_failed_result(intent, message))
+                continue
+            if not intent["previous_exists"] and not current_sha256:
+                message = "启动恢复：新文件尚未产生，无需回滚"
+                store.fail_execute(intent["id"], message, fallback_result=_failed_result(intent, message))
+                continue
             try:
                 _restore_previous(intent, target)
-            except Exception:
-                LOGGER.exception("恢复旧文件失败")
-            try:
-                store.fail_execute(
+            except Exception as restore_exc:
+                LOGGER.exception("恢复旧文件失败，保留现场")
+                store.mark_recovery_required(
                     intent["id"],
-                    "启动恢复：写入未完成，已按写入意图回滚",
-                    fallback_result=_failed_result(
-                        intent, "启动恢复：写入未完成，已按写入意图回滚"
-                    ),
+                    f"启动恢复失败：{restore_exc}",
                 )
-            except Exception:
-                LOGGER.exception("回滚恢复状态失败")
+                continue
+            message = "启动恢复：写入未完成，已核验恢复旧文件"
+            store.fail_execute(intent["id"], message, fallback_result=_failed_result(intent, message))
         except Exception:
             LOGGER.exception("恢复写入意图失败")
+            try:
+                if target is not None:
+                    store.mark_recovery_required(intent["id"], "启动恢复异常，现场已保留")
+            except Exception:
+                LOGGER.exception("标记恢复失败状态失败")
             continue
     return recovered
 
@@ -392,52 +469,140 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
     if action == "execute":
         raise ValueError("写入必须通过存储领取的 execute 流程")
     if action == "archive":
-        if status in {"draft", "generated", "writing"}:
-            raise ValueError("草稿未完成或正在写入，不能归档")
+        if status in {"draft", "generated", "writing", "recovery_required"}:
+            raise ValueError("草稿未完成、正在写入或等待恢复，不能归档")
         result["status"] = "archived"
         result["summary"] = f"{result['task']}: 已归档"
         return result
     raise ValueError("未知操作")
 
 
-def model_provenance(runs: list[dict[str, Any]], settings: dict[str, Any]) -> dict[str, Any]:
-    """Derive export facts from actual runs; never hardcode a model-send claim."""
-    attempted = [run for run in runs if str(run.get("send_digest", ""))]
-    succeeded = [run for run in attempted if run.get("status") == "succeeded"]
-    failed = [run for run in attempted if run.get("status") == "failed"]
-    endpoint = urlparse(str(settings.get("base_url", "")).strip())
-    host = (endpoint.hostname or "").lower()
-    loopback = host in {"127.0.0.1", "localhost", "::1"}
-    source = "local"
-    if settings.get("mode") == "byok":
-        source = "user_configured_byok" if settings.get("has_key") else "byok_without_key"
+def model_provenance(runs: list[dict[str, Any]], settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Derive export facts from run/pending snapshots; never rewrite history.
+
+    ``settings`` is accepted for older callers but intentionally ignored. The
+    current settings can describe a different endpoint than the historical run,
+    so endpoint and send facts come from each run's durable ``send_facts``.
+    A loopback endpoint is not by itself evidence of a synthetic model.
+    """
+    del settings
+    summaries: list[dict[str, Any]] = []
+    for run in runs:
+        facts = run.get("send_facts") or {}
+        legacy_success = run.get("status") == "succeeded"
+        request_sent = facts.get("request_sent")
+        if request_sent is None:
+            request_sent = True if legacy_success else "unknown"
+        response_received = facts.get("response_received")
+        if response_received is None:
+            response_received = True if legacy_success else "unknown"
+        model_call_succeeded = bool(facts.get("model_call_succeeded", legacy_success))
+        validation_succeeded = bool(facts.get("validation_succeeded", legacy_success))
+        summaries.append(
+            {
+                "attempted": bool(
+                    facts.get("request_attempted", bool(run.get("send_digest", "")) or legacy_success)
+                ),
+                "request_sent": request_sent,
+                "response_received": response_received,
+                "model_call_succeeded": model_call_succeeded,
+                "validation_succeeded": validation_succeeded,
+                "status": run.get("status", ""),
+                "requested_model": str(run.get("requested_model", "")),
+                "actual_model": str(run.get("actual_model", "")),
+                "send_facts": facts,
+            }
+        )
+    attempted = [item for item in summaries if item["attempted"]]
+    sent = [item for item in attempted if item["request_sent"] is True]
+    maybe_sent = [item for item in attempted if item["request_sent"] == "unknown"]
+    responded = [item for item in attempted if item["response_received"] is True]
+    model_calls = [item for item in attempted if item["model_call_succeeded"]]
+    validations = [item for item in attempted if item["validation_succeeded"]]
+    failed = [item for item in attempted if item["status"] == "failed"]
+    if not attempted:
+        model_request_sent: bool | str = False
+        request_sent_basis = "no_request"
+    elif sent:
+        model_request_sent = True
+        request_sent_basis = "response_received_or_sent_fact"
+    elif maybe_sent:
+        model_request_sent = "unknown"
+        request_sent_basis = "request_maybe_sent"
+    else:
+        model_request_sent = False
+        request_sent_basis = "request_not_sent"
     if not attempted:
         real_model_sent: bool | str = False
-        basis = "no_run"
-    elif loopback:
-        real_model_sent = False
-        basis = "loopback_endpoint"
-    else:
+        real_basis = "no_request"
+    elif sent or maybe_sent:
         real_model_sent = "unknown"
-        basis = "app_cannot_distinguish_remote_provider"
-    requested = sorted({str(run.get("requested_model", "")) for run in attempted if run.get("requested_model")})
-    actual = sorted({str(run.get("actual_model", "")) for run in attempted if run.get("actual_model")})
+        real_basis = "endpoint_identity_unverified"
+    else:
+        real_model_sent = False
+        real_basis = "request_not_sent"
+    hosts = sorted(
+        {
+            str(item["send_facts"].get("endpoint_host", ""))
+            for item in attempted
+            if item["send_facts"].get("endpoint_host")
+        }
+    )
+    schemes = sorted(
+        {
+            str(item["send_facts"].get("endpoint_scheme", ""))
+            for item in attempted
+            if item["send_facts"].get("endpoint_scheme")
+        }
+    )
+    ports = sorted(
+        {
+            str(item["send_facts"].get("endpoint_port", ""))
+            for item in attempted
+            if item["send_facts"].get("endpoint_port")
+        }
+    )
+    sources = sorted(
+        {
+            str(item["send_facts"].get("endpoint_source", ""))
+            for item in attempted
+            if item["send_facts"].get("endpoint_source")
+        }
+    )
+    loopback = any(host in {"127.0.0.1", "localhost", "::1"} for host in hosts)
+    requested = sorted({item["requested_model"] for item in attempted if item["requested_model"]})
+    actual = sorted({item["actual_model"] for item in attempted if item["actual_model"]})
     return {
         "model_request_attempted": bool(attempted),
-        "model_request_sent": bool(succeeded),
-        "model_request_succeeded": bool(succeeded),
+        "model_request_sent": model_request_sent,
+        "model_request_succeeded": bool(model_calls),
+        "model_validation_succeeded": bool(validations),
         "model_request_failed": bool(failed),
-        "model_request_sent_basis": "succeeded_run" if succeeded else ("failed_attempt_only" if failed else "no_run"),
+        "model_request_sent_basis": request_sent_basis,
         "model_request_count": len(attempted),
         "model_endpoint": {
-            "source": source,
-            "host": host,
-            "synthetic_loopback": loopback,
+            "source": sources[0] if len(sources) == 1 else ("mixed" if sources else "unknown"),
+            "sources": sources,
+            "host": hosts[0] if len(hosts) == 1 else ("mixed" if hosts else ""),
+            "hosts": hosts,
+            "scheme": schemes[0] if len(schemes) == 1 else ("mixed" if schemes else ""),
+            "schemes": schemes,
+            "ports": ports,
+            "loopback_endpoint": loopback,
+            "synthetic_loopback": "unknown",
+            "endpoint_identity": "unknown",
+        },
+        "request_facts": {
+            "attempted": bool(attempted),
+            "request_sent": model_request_sent,
+            "response_received": True if responded else ("unknown" if maybe_sent else False),
+            "model_call_succeeded": bool(model_calls),
+            "validation_succeeded": bool(validations),
         },
         "requested_models": requested,
         "actual_models": actual,
         "real_model_sent": real_model_sent,
-        "real_model_sent_basis": basis,
+        "real_model_sent_basis": real_basis,
         "key_material_included": False,
         "root_scope_required": True,
         "model_gate_required": True,

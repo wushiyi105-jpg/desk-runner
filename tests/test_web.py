@@ -55,7 +55,7 @@ class WebTest(unittest.TestCase):
             self.assertIn("Desk Runner", body)
         code, body, _ = request(self.base + "/api/health")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["version"], "0.3.0")
+        self.assertEqual(json.loads(body)["version"], "0.3.1")
 
     def test_create_and_export(self):
         code, _, headers = request(
@@ -138,6 +138,32 @@ class WebTest(unittest.TestCase):
         code, body, _ = request(self.base + f"/app/tasks/{record_id}")
         self.assertIn("待模型判断", body)
         self.assertIn("## 行动项", body)
+        code, body, _ = request(self.base + f"/app/tasks/{record_id}/export")
+        self.assertEqual(code, 200)
+        first_boundary = json.loads(body)["boundary"]
+        self.assertTrue(first_boundary["model_request_sent"])
+        self.assertEqual(first_boundary["model_endpoint"]["host"], "127.0.0.1")
+        self.assertEqual(first_boundary["real_model_sent"], "unknown")
+
+        request(
+            self.base + "/app/settings/ai",
+            {
+                "mode": "byok",
+                "base_url": "http://localhost:9/v1",
+                "model_name": "synthetic-model-2",
+                "timeout_seconds": "5",
+                "max_output_tokens": "900",
+                "daily_limit": "50",
+                "api_key": "sk-test-2",
+            },
+        )
+        code, body, _ = request(self.base + f"/app/tasks/{record_id}/export")
+        self.assertEqual(code, 200)
+        second_boundary = json.loads(body)["boundary"]
+        self.assertEqual(second_boundary["model_endpoint"]["host"], "127.0.0.1")
+        self.assertNotEqual(second_boundary["requested_models"], ["synthetic-model-2"])
+        self.assertTrue(second_boundary["model_request_sent"])
+        self.assertEqual(second_boundary["real_model_sent"], "unknown")
 
 
 if __name__ == "__main__":

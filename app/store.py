@@ -17,7 +17,7 @@ from cryptography.exceptions import InvalidTag
 
 from . import domain, security
 
-LATEST = 4
+LATEST = 5
 SETTING_KEYS = {
     "mode",
     "base_url",
@@ -125,6 +125,7 @@ class Store:
                         input_digest TEXT NOT NULL,
                         config_digest TEXT NOT NULL,
                         send_digest TEXT NOT NULL,
+                        send_facts TEXT NOT NULL DEFAULT '{}',
                         output TEXT NOT NULL,
                         error TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL
@@ -191,10 +192,12 @@ class Store:
                         record_id TEXT NOT NULL,
                         record_version INTEGER NOT NULL,
                         target TEXT NOT NULL,
+                        target_key TEXT NOT NULL DEFAULT '',
                         content TEXT NOT NULL,
                         content_sha256 TEXT NOT NULL,
                         previous_exists INTEGER NOT NULL DEFAULT 0,
                         previous_content TEXT NOT NULL DEFAULT '',
+                        previous_blob BLOB,
                         previous_sha256 TEXT NOT NULL DEFAULT '',
                         record_snapshot TEXT NOT NULL,
                         state TEXT NOT NULL,
@@ -207,6 +210,20 @@ class Store:
                     """
                 )
                 conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)", (_now(),))
+            if 5 not in applied:
+                self._ensure_column(conn, "write_intents", "target_key", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(conn, "write_intents", "previous_blob", "BLOB")
+                self._ensure_column(conn, "ai_runs", "send_facts", "TEXT NOT NULL DEFAULT '{}'")
+                for row in conn.execute("SELECT id, target FROM write_intents WHERE target_key = ''").fetchall():
+                    conn.execute(
+                        "UPDATE write_intents SET target_key = ? WHERE id = ?",
+                        (domain.target_key(row["target"]), row["id"]),
+                    )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_write_intents_pending_target "
+                    "ON write_intents(target_key) WHERE state = 'pending'"
+                )
+                conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)", (_now(),))
             conn.execute("UPDATE records SET updated_at = COALESCE(NULLIF(updated_at,''), created_at)")
 
     @staticmethod
@@ -278,6 +295,13 @@ class Store:
             ).fetchone()
             if active:
                 raise ConflictError("该任务已有未完成的写入，请先恢复或等待完成")
+            key = domain.target_key(str(plan["target"]))
+            target_active = conn.execute(
+                "SELECT id FROM write_intents WHERE target_key = ? AND state = 'pending'",
+                (key,),
+            ).fetchone()
+            if target_active:
+                raise ConflictError("目标文件已有未完成的写入，请先恢复或等待完成")
             claim_result = dict(current)
             claim_result["status"] = "writing"
             claim_result["write_intent"] = {
@@ -287,20 +311,25 @@ class Store:
                 "content_sha256": plan["content_sha256"],
             }
             claim_result["summary"] = f"{current.get('task', '')}: 正在写入，等待落盘确认"
+            previous_blob = plan.get("previous_bytes")
+            if previous_blob is None and plan.get("previous_exists"):
+                previous_blob = str(plan.get("previous_content", "")).encode("utf-8")
             conn.execute(
                 "INSERT INTO write_intents "
-                "(id, record_id, record_version, target, content, content_sha256, previous_exists, "
-                "previous_content, previous_sha256, record_snapshot, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                "(id, record_id, record_version, target, target_key, content, content_sha256, previous_exists, "
+                "previous_content, previous_blob, previous_sha256, record_snapshot, state, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
                 (
                     intent_id,
                     record["id"],
                     version + 1,
                     str(plan["target"]),
+                    key,
                     str(plan["content"]),
                     plan["content_sha256"],
                     int(bool(plan.get("previous_exists"))),
                     str(plan.get("previous_content", "")),
+                    previous_blob,
                     str(plan.get("previous_sha256", "")),
                     _json(current),
                     now,
@@ -371,11 +400,8 @@ class Store:
             ).fetchone()
             if row:
                 current = json.loads(row["result"])
-                if (
-                    int(row["version"]) == int(intent["record_version"])
-                    and current.get("status") == "writing"
-                    and (current.get("write_intent") or {}).get("id") == intent_id
-                ):
+                claim = current.get("write_intent") or {}
+                if claim.get("id") == intent_id and current.get("status") in {"writing", "recovery_required"}:
                     fallback = dict(fallback_result or json.loads(intent["record_snapshot"]))
                     fallback["status"] = "approved"
                     fallback["write_error"] = str(error)[:1000]
@@ -384,6 +410,46 @@ class Store:
                     conn.execute(
                         "UPDATE records SET result = ?, version = version + 1, updated_at = ? WHERE id = ?",
                         (_json(fallback), _now(), intent["record_id"]),
+                    )
+            conn.execute("COMMIT")
+        return self.get(intent["record_id"])
+
+    def mark_recovery_required(self, intent_id: str, error: str) -> dict[str, Any] | None:
+        """Keep the intent pending but stop presenting the task as safely rolled back."""
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute("SELECT * FROM write_intents WHERE id = ?", (intent_id,)).fetchone()
+            if not intent:
+                raise ValueError("写入意图不存在")
+            if intent["state"] != "pending":
+                conn.execute("COMMIT")
+                return self.get(intent["record_id"])
+            conn.execute(
+                "UPDATE write_intents SET error = ?, updated_at = ? WHERE id = ?",
+                (str(error)[:2000], _now(), intent_id),
+            )
+            row = conn.execute(
+                "SELECT version, result FROM records WHERE id = ?", (intent["record_id"],)
+            ).fetchone()
+            if row:
+                current = json.loads(row["result"])
+                if (
+                    int(row["version"]) == int(intent["record_version"])
+                    and current.get("status") == "writing"
+                    and (current.get("write_intent") or {}).get("id") == intent_id
+                ):
+                    blocked = dict(current)
+                    blocked["status"] = "recovery_required"
+                    blocked["write_error"] = str(error)[:1000]
+                    blocked["write_intent"] = {
+                        "id": intent_id,
+                        "state": "pending",
+                        "target": intent["target"],
+                    }
+                    blocked["summary"] = f"{current.get('task', '')}: 旧文件恢复失败或目标冲突，现场已保留，待重试恢复"
+                    conn.execute(
+                        "UPDATE records SET result = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                        (_json(blocked), _now(), intent["record_id"]),
                     )
             conn.execute("COMMIT")
         return self.get(intent["record_id"])
@@ -415,6 +481,12 @@ class Store:
             "previous_exists": bool(row["previous_exists"]),
             "previous_content": row["previous_content"],
             "previous_sha256": row["previous_sha256"],
+            "previous_bytes": (
+                bytes(row["previous_blob"])
+                if row["previous_blob"] is not None
+                else str(row["previous_content"]).encode("utf-8")
+            ),
+            "previous_bytes_exact": row["previous_blob"] is not None,
             "record_snapshot": json.loads(row["record_snapshot"]),
             "state": row["state"],
             "error": row["error"],
@@ -648,7 +720,15 @@ class Store:
         record_result: dict[str, Any] | None = None,
         requested_model: str = "",
         actual_model: str = "",
+        send_facts: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        facts = send_facts if send_facts is not None else {
+            "request_attempted": True,
+            "request_sent": True,
+            "response_received": True,
+            "model_call_succeeded": True,
+            "validation_succeeded": True,
+        }
         run_id = uuid.uuid4().hex[:12]
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -666,7 +746,8 @@ class Store:
             conn.execute(
                 "INSERT INTO ai_runs (id, pending_id, record_id, capability, status, model, requested_model, "
                 "actual_model, used_fallback, latency_ms, input_tokens, output_tokens, input_digest, config_digest, "
-                "send_digest, output, error, created_at) VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, '', ?)",
+                "send_digest, send_facts, output, error, created_at) "
+                "VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)",
                 (
                     run_id,
                     pending["id"],
@@ -681,6 +762,7 @@ class Store:
                     domain.digest(input_data or pending["request"]),
                     row["config_digest"],
                     row["send_digest"],
+                    _json(facts),
                     _json(output),
                     _now(),
                 ),
@@ -719,7 +801,15 @@ class Store:
         latency_ms: int,
         input_tokens: int,
         output_tokens: int,
+        send_facts: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        facts = send_facts if send_facts is not None else {
+            "request_attempted": True,
+            "request_sent": True,
+            "response_received": True,
+            "model_call_succeeded": True,
+            "validation_succeeded": True,
+        }
         run_id = uuid.uuid4().hex[:12]
         next_id = uuid.uuid4().hex[:12]
         with self._conn() as conn:
@@ -730,7 +820,8 @@ class Store:
             conn.execute(
                 "INSERT INTO ai_runs (id, pending_id, record_id, capability, status, model, requested_model, "
                 "actual_model, used_fallback, latency_ms, input_tokens, output_tokens, input_digest, config_digest, "
-                "send_digest, output, error, created_at) VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, '', ?)",
+                "send_digest, send_facts, output, error, created_at) "
+                "VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)",
                 (
                     run_id,
                     pending["id"],
@@ -745,6 +836,7 @@ class Store:
                     domain.digest(pending["request"]),
                     row["config_digest"],
                     row["send_digest"],
+                    _json(facts),
                     _json(current_output),
                     _now(),
                 ),
@@ -776,7 +868,20 @@ class Store:
             run = conn.execute("SELECT * FROM ai_runs WHERE id = ?", (run_id,)).fetchone()
         return self._run_row(run), self.get_pending(next_id)
 
-    def fail_pending(self, pid: str, error: str, claim_token: str = "") -> None:
+    def fail_pending(
+        self,
+        pid: str,
+        error: str,
+        claim_token: str = "",
+        send_facts: dict[str, Any] | None = None,
+    ) -> None:
+        facts = send_facts if send_facts is not None else {
+            "request_attempted": True,
+            "request_sent": "unknown",
+            "response_received": False,
+            "model_call_succeeded": False,
+            "validation_succeeded": False,
+        }
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM ai_pending WHERE id = ?", (pid,)).fetchone()
@@ -797,7 +902,8 @@ class Store:
             conn.execute(
                 "INSERT INTO ai_runs (id, pending_id, record_id, capability, status, model, requested_model, "
                 "actual_model, used_fallback, latency_ms, input_tokens, output_tokens, input_digest, config_digest, "
-                "send_digest, output, error, created_at) VALUES (?, ?, ?, ?, 'failed', ?, ?, '', 0, 0, 0, 0, ?, ?, ?, '{}', ?, ?)",
+                "send_digest, send_facts, output, error, created_at) "
+                "VALUES (?, ?, ?, ?, 'failed', ?, ?, '', 0, 0, 0, 0, ?, ?, ?, ?, '{}', ?, ?)",
                 (
                     uuid.uuid4().hex[:12],
                     pid,
@@ -808,6 +914,7 @@ class Store:
                     domain.digest(request),
                     row["config_digest"],
                     row["send_digest"],
+                    _json(facts),
                     str(error)[:2000],
                     _now(),
                 ),
@@ -853,6 +960,7 @@ class Store:
             "input_digest": row["input_digest"],
             "config_digest": row["config_digest"],
             "send_digest": row["send_digest"],
+            "send_facts": json.loads(row["send_facts"]) if row["send_facts"] else {},
             "output": json.loads(row["output"]),
             "error": row["error"],
             "created_at": row["created_at"],

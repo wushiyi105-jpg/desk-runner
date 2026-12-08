@@ -78,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
                 "version": domain.VERSION,
                 "record": record,
                 "runs": runs,
-                "boundary": domain.model_provenance(runs, STORE.settings()),
+                "boundary": domain.model_provenance(runs),
             }
             data = _json_bytes(payload)
             self.send_response(200)
@@ -130,6 +130,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._redirect(f"/app/tasks/{completed['id']}")
                 result = domain.act(record, action, form)
                 STORE.update_result(record["id"], result, expected_version=record["version"])
+                return self._redirect(f"/app/tasks/{record['id']}")
+            match = re.fullmatch(r"/app/tasks/([a-f0-9]+)/recover", path)
+            if match:
+                record = STORE.get(match.group(1))
+                if not record:
+                    raise ValueError("任务不存在")
+                domain.recover_executions(STORE)
                 return self._redirect(f"/app/tasks/{record['id']}")
             match = re.fullmatch(r"/app/tasks/([a-f0-9]+)/ai/(judge|explain|generate|observe)", path)
             if match:

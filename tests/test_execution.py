@@ -154,31 +154,166 @@ class ExecutionTest(unittest.TestCase):
 
     def test_model_provenance_is_derived_not_hardcoded(self):
         loopback = domain.model_provenance(
-            [{"status": "succeeded", "send_digest": "d", "requested_model": "m", "actual_model": "m"}],
-            {"mode": "byok", "base_url": "http://127.0.0.1:9999/v1", "has_key": True},
+            [
+                {
+                    "status": "succeeded",
+                    "send_digest": "d",
+                    "requested_model": "m",
+                    "actual_model": "m",
+                    "send_facts": {
+                        "request_attempted": True,
+                        "request_sent": True,
+                        "response_received": True,
+                        "model_call_succeeded": True,
+                        "validation_succeeded": True,
+                        "endpoint_host": "127.0.0.1",
+                        "endpoint_scheme": "http",
+                        "endpoint_source": "user_configured_byok",
+                    },
+                }
+            ],
         )
         self.assertTrue(loopback["model_request_sent"])
-        self.assertFalse(loopback["real_model_sent"])
-        self.assertTrue(loopback["model_endpoint"]["synthetic_loopback"])
+        self.assertEqual(loopback["real_model_sent"], "unknown")
+        self.assertTrue(loopback["model_endpoint"]["loopback_endpoint"])
+        self.assertEqual(loopback["model_endpoint"]["synthetic_loopback"], "unknown")
 
         remote = domain.model_provenance(
-            [{"status": "succeeded", "send_digest": "d", "requested_model": "m", "actual_model": "m"}],
-            {"mode": "byok", "base_url": "https://api.example.com/v1", "has_key": True},
+            [
+                {
+                    "status": "succeeded",
+                    "send_digest": "d",
+                    "requested_model": "m",
+                    "actual_model": "m",
+                    "send_facts": {
+                        "request_attempted": True,
+                        "request_sent": True,
+                        "response_received": True,
+                        "model_call_succeeded": True,
+                        "validation_succeeded": True,
+                        "endpoint_host": "api.example.com",
+                        "endpoint_source": "user_configured_byok",
+                    },
+                }
+            ],
         )
         self.assertEqual(remote["real_model_sent"], "unknown")
         self.assertEqual(remote["model_endpoint"]["source"], "user_configured_byok")
 
         failed = domain.model_provenance(
-            [{"status": "failed", "send_digest": "d", "requested_model": "m", "actual_model": ""}],
-            {"mode": "byok", "base_url": "https://api.example.com/v1", "has_key": True},
+            [
+                {
+                    "status": "failed",
+                    "send_digest": "d",
+                    "requested_model": "m",
+                    "actual_model": "",
+                    "send_facts": {
+                        "request_attempted": True,
+                        "request_sent": False,
+                        "response_received": False,
+                        "model_call_succeeded": False,
+                        "validation_succeeded": False,
+                    },
+                }
+            ],
         )
         self.assertTrue(failed["model_request_attempted"])
         self.assertTrue(failed["model_request_failed"])
         self.assertFalse(failed["model_request_sent"])
 
-        empty = domain.model_provenance([], {"mode": "local", "base_url": ""})
+        empty = domain.model_provenance([])
         self.assertFalse(empty["model_request_sent"])
         self.assertFalse(empty["real_model_sent"])
+
+    def test_provenance_keeps_run_endpoint_after_settings_change_and_send_fact(self):
+        run = {
+            "status": "failed",
+            "send_digest": "d",
+            "requested_model": "m",
+            "actual_model": "",
+            "send_facts": {
+                "request_attempted": True,
+                "request_sent": True,
+                "response_received": True,
+                "model_call_succeeded": True,
+                "validation_succeeded": False,
+                "endpoint_host": "provider.example.com",
+                "endpoint_scheme": "https",
+                "endpoint_port": 443,
+                "endpoint_source": "user_configured_byok",
+            },
+        }
+        changed = domain.model_provenance([run], {"base_url": "http://localhost:9/v1"})
+        self.assertEqual(changed["model_endpoint"]["host"], "provider.example.com")
+        self.assertTrue(changed["model_request_sent"])
+        self.assertTrue(changed["model_request_succeeded"])
+        self.assertFalse(changed["model_validation_succeeded"])
+        self.assertEqual(changed["real_model_sent"], "unknown")
+        self.assertEqual(changed["model_endpoint"]["synthetic_loopback"], "unknown")
+        self.assertFalse(changed["model_endpoint"]["loopback_endpoint"])
+
+    def test_recovery_failure_stays_recovery_required_and_retry_restores_bytes(self):
+        record = self.approved()
+        target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"\xff\xfeold-bytes")
+        intent = self.store.begin_execute(record, domain.prepare_execute(record))
+        target.unlink()
+        with patch("app.domain.os.replace", side_effect=OSError("恢复替换失败")):
+            domain.recover_executions(self.store)
+        blocked = self.store.get(record["id"])
+        self.assertEqual(blocked["result"]["status"], "recovery_required")
+        self.assertIn("恢复", blocked["result"]["write_error"])
+        self.assertEqual(len(self.store.list_write_intents("pending")), 1)
+        self.assertFalse(target.exists())
+        self.assertEqual(blocked["result"]["write_intent"]["id"], intent["id"])
+
+        recovered_store = Store(self.db_path)
+        recovered = recovered_store.get(record["id"])
+        self.assertEqual(recovered["result"]["status"], "approved")
+        self.assertEqual(target.read_bytes(), b"\xff\xfeold-bytes")
+        self.assertEqual(len(recovered_store.list_write_intents("pending")), 0)
+        self.assertEqual(len(recovered_store.list_write_intents("failed")), 1)
+
+    def test_recovery_conflict_preserves_third_party_content(self):
+        record = self.approved()
+        target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"old")
+        self.store.begin_execute(record, domain.prepare_execute(record))
+        target.write_bytes(b"third-party")
+        domain.recover_executions(self.store)
+        blocked = self.store.get(record["id"])
+        self.assertEqual(blocked["result"]["status"], "recovery_required")
+        self.assertEqual(target.read_bytes(), b"third-party")
+        self.assertEqual(len(self.store.list_write_intents("pending")), 1)
+
+    def test_two_records_same_target_only_one_pending(self):
+        first = self.approved()
+        payload = dict(PAYLOAD, task="另一份周会纪要")
+        created = domain.create(payload)
+        generated = domain.apply_generated(created, {"title": "另一份", "body": BODY}, generated_by_model="synthetic")
+        reviewed = domain.apply_judge(generated, JUDGED, judged_by_model="synthetic")
+        approved = domain.act({"result": reviewed}, "approve", {})
+        second = self.store.save(domain.KIND, payload, approved)
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def claim(record):
+            try:
+                barrier.wait(timeout=5)
+                outcomes.append(self.store.begin_execute(record, domain.prepare_execute(record)))
+            except Exception as exc:  # noqa: BLE001
+                outcomes.append(exc)
+
+        threads = [threading.Thread(target=claim, args=(first,)), threading.Thread(target=claim, args=(second,))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(sum(not isinstance(item, Exception) for item in outcomes), 1, outcomes)
+        self.assertEqual(len(self.store.list_write_intents("pending")), 1)
+        self.assertFalse((Path(self.tmp.name) / "meeting-notes" / "weekly.md").exists())
 
 
 if __name__ == "__main__":

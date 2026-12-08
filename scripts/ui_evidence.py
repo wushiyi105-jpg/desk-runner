@@ -17,6 +17,7 @@ import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
@@ -262,6 +263,60 @@ def main() -> None:
                 "matches_receipt": written.is_file() and sha256(written) == completed["result"]["receipt"][0]["sha256"],
             }
 
+            # Recovery failure keeps the intent pending and the original bytes intact.
+            recovery_payload = {
+                "task": "恢复失败任务",
+                "root": "recovery",
+                "filename": "recovery.md",
+                "transcript": TRANSCRIPT,
+                "requirements": "包含议题、结论、行动项。",
+            }
+            recovery_target = desk_root / "recovery" / "recovery.md"
+            recovery_target.parent.mkdir(parents=True)
+            recovery_target.write_bytes(b"\xff\xfeold-bytes")
+            recovery_created = domain.create(recovery_payload)
+            recovery_generated = domain.apply_generated(
+                recovery_created,
+                {"title": "恢复任务", "body": BODY, "suggestions": [], "editable": True},
+                generated_by_model="synthetic-minutes",
+            )
+            recovery_reviewed = domain.apply_judge(
+                recovery_generated,
+                {
+                    "verdict": "usable",
+                    "risk": "low",
+                    "confidence": 0.9,
+                    "findings": [],
+                    "missing": [],
+                    "next_action": "采用。",
+                },
+                judged_by_model="synthetic-minutes",
+            )
+            recovery_approved = domain.act({"result": recovery_reviewed}, "approve", {})
+            recovery_record = store.save(domain.KIND, recovery_payload, recovery_approved)
+            intent = store.begin_execute(recovery_record, domain.prepare_execute(recovery_record))
+            recovery_target.unlink()
+            with patch("app.domain.os.replace", side_effect=OSError("恢复替换失败")):
+                domain.recover_executions(store)
+            blocked = store.get(recovery_record["id"])
+            page.goto(base + f"/app/tasks/{recovery_record['id']}")
+            shot(page, "24-recovery-required.png")
+            manifest["recovery_failure"] = {
+                "status": blocked["result"]["status"],
+                "intent_state": store.get_write_intent(intent["id"])["state"],
+                "target_exists": recovery_target.exists(),
+                "write_error": blocked["result"].get("write_error", ""),
+            }
+            page.get_by_role("button", name="重试恢复旧文件").click()
+            page.wait_for_load_state("networkidle")
+            shot(page, "25-recovery-retried.png")
+            retried = store.get(recovery_record["id"])
+            manifest["recovery_retry"] = {
+                "status": retried["result"]["status"],
+                "target_bytes": recovery_target.read_bytes().hex() if recovery_target.is_file() else "",
+                "pending_intents": len(store.list_write_intents("pending")),
+            }
+
             # Export JSON and verify boundary declaration contains no secret.
             with page.expect_download() as download_info:
                 page.get_by_role("link", name="导出 JSON").click()
@@ -309,6 +364,36 @@ def main() -> None:
                     step["result"]["inside"] for step in observe_run["output"]["steps"] if step["tool"] == "check_scope"
                 ),
             }
+
+            # Changing settings after runs must not rewrite the historical endpoint.
+            store.save_settings(
+                {
+                    "mode": "byok",
+                    "base_url": "http://localhost:9/v1",
+                    "model_name": "synthetic-minutes-after-change",
+                    "timeout_seconds": "20",
+                    "max_output_tokens": "900",
+                    "daily_limit": "50",
+                },
+            )
+            page.goto(base + f"/app/tasks/{rid}")
+            with page.expect_download() as download_info:
+                page.get_by_role("link", name="导出 JSON").click()
+            changed_export_path = out / "export-after-settings-change.json"
+            download_info.value.save_as(str(changed_export_path))
+            changed_export = json.loads(changed_export_path.read_text(encoding="utf-8"))
+            changed_boundary = changed_export["boundary"]
+            historical_host = changed_boundary["model_endpoint"]["host"]
+            manifest["export_after_settings_change"] = {
+                "endpoint_host": historical_host,
+                "expected_host": "127.0.0.1",
+                "real_model_sent": changed_boundary["real_model_sent"],
+                "synthetic_loopback": changed_boundary["model_endpoint"]["synthetic_loopback"],
+                "requested_models": changed_boundary["requested_models"],
+                "model_request_sent": changed_boundary["model_request_sent"],
+            }
+            if historical_host != "127.0.0.1":
+                raise ValueError("settings change rewrote historical model endpoint")
 
             # Config drift: pending is canceled before any model call.
             page.goto(base + "/app/tasks/new")
@@ -385,7 +470,8 @@ def main() -> None:
         manifest["synthetic_http_hosts"] = sorted(set(fake.hosts))
         manifest["synthetic_key_seen"] = fake.key_seen
         manifest["model_base_url"] = model_url
-        manifest["real_model_sent"] = any(
+        manifest["real_model_sent"] = export["boundary"]["real_model_sent"]
+        manifest["non_loopback_hosts_observed"] = any(
             not host.startswith(("127.0.0.1", "localhost")) for host in fake.hosts
         )
         manifest["byok_runs"] = len([run for run in store.list_runs() if run["status"] == "succeeded"])
