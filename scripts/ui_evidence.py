@@ -318,6 +318,7 @@ def main() -> None:
             }
 
             # Export JSON and verify boundary declaration contains no secret.
+            page.goto(base + f"/app/tasks/{rid}")
             with page.expect_download() as download_info:
                 page.get_by_role("link", name="导出 JSON").click()
             download = download_info.value
