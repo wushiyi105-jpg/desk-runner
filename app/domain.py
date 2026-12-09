@@ -423,9 +423,11 @@ def recover_executions(store: Any, base: Path | None = None) -> list[str]:
                     store.complete_recovery(intent["id"], completed)
                     recovered.append(intent["id"])
                     continue
-                except Exception:
+                except Exception as exc:
                     LOGGER.exception("恢复完成写入失败")
-                    store.mark_recovery_required(intent["id"], "恢复完成写入失败，现场已保留")
+                    store.mark_recovery_required(
+                        intent["id"], f"恢复完成写入失败：{exc}；现场已保留"
+                    )
                     continue
             if intent["previous_exists"] and current_sha256 == intent["previous_sha256"]:
                 message = "启动恢复：文件已是旧内容，未覆盖"

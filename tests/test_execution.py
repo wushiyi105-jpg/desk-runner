@@ -151,10 +151,8 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(int(pending[0]["record_version"]), blocked["version"])
         self.assertEqual(target.read_text(encoding="utf-8"), BODY.rstrip())
 
-        # A later start, with the fault gone, must finish exactly once.
+        # A later Store start runs recovery and must finish exactly once.
         recovered_store = Store(self.db_path)
-        recovered = domain.recover_executions(recovered_store)
-        self.assertEqual(recovered, [intent_id])
         completed = recovered_store.get(record["id"])
         self.assertEqual(completed["result"]["status"], "completed")
         receipt = completed["result"]["receipt"][0]
