@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desk-runner"
-version = "0.3.1"
+version = "0.3.2"
 description = "限定目录内生成会议纪要的可审计工作台"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=41"]

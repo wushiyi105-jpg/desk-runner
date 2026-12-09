@@ -55,7 +55,7 @@ class WebTest(unittest.TestCase):
             self.assertIn("Desk Runner", body)
         code, body, _ = request(self.base + "/api/health")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["version"], "0.3.1")
+        self.assertEqual(json.loads(body)["version"], "0.3.2")
 
     def test_create_and_export(self):
         code, _, headers = request(

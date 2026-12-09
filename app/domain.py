@@ -16,7 +16,7 @@ LOGGER = logging.getLogger(__name__)
 TITLE = "Desk Runner"
 TAGLINE = "在限定目录内生成会议纪要，模型起草、程序守边界、用户确认后写盘。"
 KIND = "desk_task"
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 FIELDS = [
     {
@@ -420,7 +420,7 @@ def recover_executions(store: Any, base: Path | None = None) -> list[str]:
             if current_sha256 == intent["content_sha256"]:
                 try:
                     completed = _completion_result(intent, target, recovered=True)
-                    store.complete_execute(intent["id"], completed)
+                    store.complete_recovery(intent["id"], completed)
                     recovered.append(intent["id"])
                     continue
                 except Exception:

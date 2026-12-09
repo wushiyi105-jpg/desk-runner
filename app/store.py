@@ -377,6 +377,68 @@ class Store:
             conn.execute("COMMIT")
         return self.get(intent["record_id"])
 
+    def complete_recovery(self, intent_id: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Commit a recovery that already verified the target has intended bytes.
+
+        Recovery is a distinct transition from ``writing``. The record may only
+        be ``recovery_required`` after ``mark_recovery_required`` moved both the
+        record version and the durable intent version in one transaction. A
+        retry after a transient completion failure therefore finds the same
+        version and can commit once; a later retry sees ``committed`` and is
+        idempotent.
+        """
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute("SELECT * FROM write_intents WHERE id = ?", (intent_id,)).fetchone()
+            if not intent:
+                raise ValueError("写入意图不存在")
+            if intent["state"] == "committed":
+                conn.execute("COMMIT")
+                return self.get(intent["record_id"])
+            if intent["state"] != "pending":
+                raise ConflictError("写入意图已结束，不能重复完成")
+            row = conn.execute(
+                "SELECT version, result FROM records WHERE id = ?", (intent["record_id"],)
+            ).fetchone()
+            if not row:
+                raise ConflictError("记录不存在")
+            current = json.loads(row["result"])
+            if (
+                current.get("status") != "recovery_required"
+                or (current.get("write_intent") or {}).get("id") != intent_id
+            ):
+                raise ConflictError("记录已变化，不能完成这次恢复")
+            record_version = int(row["version"])
+            intent_version = int(intent["record_version"])
+            if record_version == intent_version + 1:
+                # 0.3.1 incremented the record without moving the durable
+                # intent version. Repair only this one-step recovery gap in
+                # the same transaction; wider drift still fails closed.
+                conn.execute(
+                    "UPDATE write_intents SET record_version = ? WHERE id = ?",
+                    (record_version, intent_id),
+                )
+            elif record_version != intent_version:
+                raise ConflictError("记录已变化，不能完成这次恢复")
+            receipt = result.get("receipt") or []
+            if (
+                result.get("status") != "completed"
+                or (result.get("write_intent") or {}).get("id") != intent_id
+                or not receipt
+                or receipt[0].get("sha256") != intent["content_sha256"]
+            ):
+                raise ConflictError("恢复结果与写入意图不一致")
+            conn.execute(
+                "UPDATE records SET result = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                (_json(result), _now(), intent["record_id"]),
+            )
+            conn.execute(
+                "UPDATE write_intents SET state = 'committed', updated_at = ? WHERE id = ?",
+                (_now(), intent_id),
+            )
+            conn.execute("COMMIT")
+        return self.get(intent["record_id"])
+
     def fail_execute(
         self,
         intent_id: str,
@@ -450,6 +512,13 @@ class Store:
                     conn.execute(
                         "UPDATE records SET result = ?, version = version + 1, updated_at = ? WHERE id = ?",
                         (_json(blocked), _now(), intent["record_id"]),
+                    )
+                    # The record and its durable intent must move version together.
+                    # Otherwise a legitimate recovery completion is forever
+                    # rejected by the old version or by status != writing.
+                    conn.execute(
+                        "UPDATE write_intents SET record_version = record_version + 1 WHERE id = ?",
+                        (intent_id,),
                     )
             conn.execute("COMMIT")
         return self.get(intent["record_id"])

@@ -2,12 +2,12 @@
 
 Draft meeting minutes inside a scoped directory: the model writes the draft, the program enforces the boundary, and files are written only after explicit user approval.
 
-## What 0.3.1 does
+## What 0.3.2 does
 
 - Creating a task stores only the task name, scoped subdirectory, Markdown filename, transcript and requirements. Status is `draft`; no file is written.
 - `generate` asks the model for Markdown minutes. The program requires at least 80 characters and a `## ` section, then stores the draft with its SHA-256.
 - `judge` classifies the draft as `usable / needs_work / blocked`; only `usable` can be approved.
-- The user approves, then explicitly writes. The write is claimed by the store before any file mutation, uses a unique temporary file and a durable intent, restores exact previous bytes on replace failure, and recovers a failed DB commit on restart. A failed or conflicting restore preserves the scene as `recovery_required` instead of claiming a rollback.
+- The user approves, then explicitly writes. The write is claimed by the store before any file mutation, uses a unique temporary file and a durable intent, restores exact previous bytes on replace failure, and recovers a failed DB commit on restart. A failed or conflicting restore preserves the scene as `recovery_required` instead of claiming a rollback. If recovery's own completion commit fails transiently, the record version and durable intent version move together in one transaction, so a later start can finish exactly once.
 - `explain` explains the decision; `observe` may call `list_workspace / read_file / check_scope / finish` for at most 4 steps.
 - Every model request stops at a preview page showing endpoint, model, prompts, output limit and timeout.
 - A config or record change invalidates the pending request with HTTP 409; there is no silent retry or model fallback.

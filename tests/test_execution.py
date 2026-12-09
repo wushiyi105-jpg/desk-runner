@@ -1,5 +1,6 @@
 """DSR-R1 write-intent, concurrency and recovery tests."""
 
+import json
 import os
 import tempfile
 import threading
@@ -124,6 +125,88 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(recovered["result"]["write_recovery"]["recovered"], True)
         self.assertEqual(recovered["result"]["receipt"][0]["write_id"], pending[0]["id"])
         self.assertEqual(len(recovered_store.list_write_intents("committed")), 1)
+
+    def test_recovery_completion_failure_then_retry_commits_once_and_releases_lock(self):
+        record = self.approved()
+        with (
+            patch.object(self.store, "complete_execute", side_effect=RuntimeError("完成提交失败")),
+            self.assertRaises(ConflictError),
+        ):
+            domain.execute(self.store, record)
+        pending = self.store.list_write_intents("pending")
+        self.assertEqual(len(pending), 1)
+        intent_id = pending[0]["id"]
+        target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
+        self.assertEqual(target.read_text(encoding="utf-8"), BODY.rstrip())
+
+        # The target already has the intended bytes, but recovery's own
+        # completion commit fails once. Recovery state must still be durable.
+        with patch.object(self.store, "complete_recovery", side_effect=RuntimeError("恢复提交失败")):
+            domain.recover_executions(self.store)
+        blocked = self.store.get(record["id"])
+        self.assertEqual(blocked["result"]["status"], "recovery_required")
+        pending = self.store.list_write_intents("pending")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["id"], intent_id)
+        self.assertEqual(int(pending[0]["record_version"]), blocked["version"])
+        self.assertEqual(target.read_text(encoding="utf-8"), BODY.rstrip())
+
+        # A later start, with the fault gone, must finish exactly once.
+        recovered_store = Store(self.db_path)
+        recovered = domain.recover_executions(recovered_store)
+        self.assertEqual(recovered, [intent_id])
+        completed = recovered_store.get(record["id"])
+        self.assertEqual(completed["result"]["status"], "completed")
+        receipt = completed["result"]["receipt"][0]
+        self.assertEqual(receipt["write_id"], intent_id)
+        self.assertEqual(receipt["sha256"], pending[0]["content_sha256"])
+        self.assertEqual(completed["result"]["write_recovery"]["recovered"], True)
+        self.assertEqual(len(recovered_store.list_write_intents("pending")), 0)
+        self.assertEqual(len(recovered_store.list_write_intents("committed")), 1)
+
+        # Repeated recovery is a no-op, not a second completion.
+        self.assertEqual(domain.recover_executions(recovered_store), [])
+        self.assertEqual(recovered_store.get(record["id"])["result"]["status"], "completed")
+
+        # The same-target pending lock is released only after the commit.
+        next_record = self.approved()
+        next_intent = recovered_store.begin_execute(next_record, domain.prepare_execute(next_record))
+        self.assertEqual(len(recovered_store.list_write_intents("pending")), 1)
+        recovered_store.fail_execute(next_intent["id"], "清理测试领取")
+
+    def test_legacy_recovery_required_version_gap_is_repaired_once(self):
+        record = self.approved()
+        intent = self.store.begin_execute(record, domain.prepare_execute(record))
+        target = Path(self.tmp.name) / "meeting-notes" / "weekly.md"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(str(intent["content"]).encode("utf-8"))
+
+        # Simulate the 0.3.1 persisted scene: recovery_required bumped the
+        # record but left write_intents.record_version one step behind.
+        with self.store._conn() as conn:
+            row = conn.execute(
+                "SELECT version, result FROM records WHERE id = ?", (record["id"],)
+            ).fetchone()
+            blocked = json.loads(row["result"])
+            blocked["status"] = "recovery_required"
+            blocked["write_intent"] = {
+                "id": intent["id"],
+                "state": "pending",
+                "target": intent["target"],
+            }
+            conn.execute(
+                "UPDATE records SET result = ?, version = version + 1, updated_at = 'legacy' WHERE id = ?",
+                (json.dumps(blocked, ensure_ascii=False), record["id"]),
+            )
+
+        recovered = domain.recover_executions(self.store)
+        self.assertEqual(recovered, [intent["id"]])
+        completed = self.store.get(record["id"])
+        self.assertEqual(completed["result"]["status"], "completed")
+        self.assertEqual(len(self.store.list_write_intents("pending")), 0)
+        committed = self.store.list_write_intents("committed")
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(committed[0]["record_version"], completed["version"] - 1)
 
     def test_concurrent_execute_one_winner_and_one_conflict(self):
         record = self.approved()
