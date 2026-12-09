@@ -93,7 +93,7 @@ jobs:
           cat "$LOG"
           cat "$HEALTH"
           test "$ok" = "1"
-          python -c "import json, pathlib; d=json.loads(pathlib.Path('$HEALTH').read_text(encoding='utf-8')); assert d['ok'] is True and d['version'] == '0.3.1', d"
+          python -c "import json, pathlib; d=json.loads(pathlib.Path('$HEALTH').read_text(encoding='utf-8')); assert d['ok'] is True and d['version'] == '0.3.2', d"
       - name: Record wheel runtime evidence
         if: always()
         working-directory: ${{ runner.temp }}
@@ -143,7 +143,7 @@ jobs:
           import json
           from pathlib import Path
           m = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
-          assert m["version"] == "0.3.1", m["version"]
+          assert m["version"] == "0.3.2", m["version"]
           assert m["horizontal_overflow"] is False
           assert m["real_model_sent"] == "unknown"
           assert m["non_loopback_hosts_observed"] is False

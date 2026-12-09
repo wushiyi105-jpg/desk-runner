@@ -378,14 +378,15 @@ class Store:
         return self.get(intent["record_id"])
 
     def complete_recovery(self, intent_id: str, result: dict[str, Any]) -> dict[str, Any]:
-        """Commit a recovery that already verified the target has intended bytes.
+        """Commit a recovery whose target already has the intended bytes.
 
-        Recovery is a distinct transition from ``writing``. The record may only
-        be ``recovery_required`` after ``mark_recovery_required`` moved both the
-        record version and the durable intent version in one transaction. A
-        retry after a transient completion failure therefore finds the same
-        version and can commit once; a later retry sees ``committed`` and is
-        idempotent.
+        Recovery can start from ``writing`` when the original completion failed
+        without changing the record state, or from ``recovery_required`` after
+        a failed restore/completion preserved the scene. ``complete_recovery``
+        accepts both, but keeps the write-intent ownership and safe version
+        checks. A retry after a transient completion failure therefore finds
+        the same version and can commit once; a later retry sees ``committed``
+        and is idempotent.
         """
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -403,14 +404,14 @@ class Store:
             if not row:
                 raise ConflictError("记录不存在")
             current = json.loads(row["result"])
-            if (
-                current.get("status") != "recovery_required"
-                or (current.get("write_intent") or {}).get("id") != intent_id
-            ):
+            status = current.get("status")
+            if status not in {"writing", "recovery_required"} or (
+                current.get("write_intent") or {}
+            ).get("id") != intent_id:
                 raise ConflictError("记录已变化，不能完成这次恢复")
             record_version = int(row["version"])
             intent_version = int(intent["record_version"])
-            if record_version == intent_version + 1:
+            if status == "recovery_required" and record_version == intent_version + 1:
                 # 0.3.1 incremented the record without moving the durable
                 # intent version. Repair only this one-step recovery gap in
                 # the same transaction; wider drift still fails closed.
